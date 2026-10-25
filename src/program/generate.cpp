@@ -1518,13 +1518,47 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
 #endif
 }
 
-/// STRATA_TRACE=1: the VRAM left at a step of the startup (finds what fills the card after the cache is sized)
+// x79 fork: the startup's steps with their times (mem_mark's places), said in one line at READY - which step a restart
+// spends its time in (the expert arena, the pack weights, the session, the cache fill...).  The clock starts when the
+// program is loaded.
+const std::chrono::steady_clock::time_point g_startup_t0 = std::chrono::steady_clock::now();
+std::vector<std::pair<std::string, double>> g_startup_marks;
+bool g_startup_said = false;
+
+double startup_seconds() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - g_startup_t0).count();
+}
+
+/// The startup timeline, once (at READY): "12.3 s to READY: 4.1 s the CUDA context and the weight arena, +2.0 s ..."
+void startup_timeline_say() {
+    if (g_startup_said) return;
+    g_startup_said = true;
+    const double total = startup_seconds();
+    std::string line;
+    double prev = 0.0;
+    for (const auto& [where, t] : g_startup_marks) {
+        char buf[48];
+        std::snprintf(buf, sizeof buf, "%s%.1f s ", line.empty() ? "" : ", +", t - prev);
+        line += buf;
+        line += where;
+        prev = t;
+    }
+    char tail[48];
+    std::snprintf(tail, sizeof tail, "%s%.1f s the rest", line.empty() ? "" : ", +", total - prev);
+    line += tail;
+    std::fprintf(stderr, "strata generate: startup %.1f s to READY: %s\n", total, line.c_str());
+}
+
+/// STRATA_TRACE=1: the VRAM left at a step of the startup (finds what fills the card after the cache is sized).
+/// x79 fork: every call before READY also records the time for the startup timeline.
 void mem_mark(const char* where) {
+    const double t = startup_seconds();
+    if (!g_startup_said) g_startup_marks.emplace_back(where, t);
     static const char* const env = std::getenv("STRATA_TRACE");
     if (env == nullptr) return;
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-    std::fprintf(stderr, "strata trace: %lld MiB free after %s\n", (long long) (free_b >> 20), where);
+    std::fprintf(stderr, "strata trace: %.1f s, %lld MiB free after %s\n", t, (long long) (free_b >> 20), where);
     // STRATA_TRACE=2: also wait for the device here and name the first step after which it reports an error.  A
     // "sticky" failure (#2013: unspecified launch failure surfacing in a later, unrelated call) is then pinned to
     // the step that ran the faulting work.  Only a diagnostic: it adds a synchronisation per mark.
@@ -6010,6 +6044,7 @@ int main(int argc, char** argv) {
         if (!arena_src.ram_warning().empty())   // #633: said before the load's numbers, which it explains
             std::fprintf(stderr, "strata generate: WARNING: %s\n", arena_src.ram_warning().c_str());
         std::fprintf(stderr, "strata generate: expert arena: %s\n", arena_src.note().c_str());
+        mem_mark("the expert arena");
         std::fprintf(stderr, "strata generate: loaded %.2f GiB at %.2f GiB/s\n",
                      (double) strata::kernels::cpu::expert_layout().total / (1024.0 * 1024 * 1024),
                      arena_src.load_gib_per_second());
@@ -6046,8 +6081,10 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    if (o.pool_measure)
+    if (o.pool_measure) {
         o.pool_affinity = measure_pool_affinity(srcp, o.pool_workers, !o.no_host_worker, o.pool_tasks);
+        mem_mark("--pool-affinity measure");
+    }
     strata::kernels::cpu::ExpertPool pool(o.pool_workers, /*pin=*/true, /*host_works=*/!o.no_host_worker,
                                         o.pool_affinity, o.pool_tasks);
     std::fprintf(stderr, "strata generate: CPU pool tasks/phase: %d%s, participating threads: %d\n",
@@ -11274,6 +11311,7 @@ int main(int argc, char** argv) {
         }
         strata::core::pin_sim_report("at READY");
         strata::core::pin_reserve_release_hard();   // the load is over: nothing else needs the headroom
+        startup_timeline_say();   // x79 fork: where the startup's seconds went
         std::printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
         std::fflush(stdout);
         std::string line;
