@@ -118,6 +118,19 @@ ARMS: tuple[Arm, ...] = (
         dynamic={"--pool-workers": "workers-1"}, needs=("hybrid_cpu",), deep_only=True),
     Arm("kv_grow", "Allocate the conversation memory as it grows", "exact", {"--kv-grow": True},
         classes=("B", "C"), backends=("cuda", "hip", "sycl"), deep_only=True),
+    # --- x79 fork: older server CPUs (an 8-core/16-thread Xeon E5 without AVX2, DDR3).  Both are exact: a CPU expert row
+    # is computed whole by one thread with the same kernel whatever the thread count, and a prefetch moves no number.
+    # The fork's --pool-affinity smt puts a pool worker on the second hardware thread of every core (14 workers instead
+    # of 7 on 8C/16T); whether that wins depends on how memory-bound the rows are, so it is measured, not assumed.
+    Arm("x79_pool_smt", "Use both hardware threads of every CPU core for the experts", "exact",
+        {"--pool-affinity": "smt"}, classes=("A", "B", "C"), backends=("cuda", "hip"), needs=("smt_cpu",)),
+    # the 128-bit kernels' prefetch distance (STRATA_IQ_PREFETCH, 2048 bytes by default): DDR3 behind a Sandy/Ivy
+    # Bridge-EP memory controller has a longer latency than the machines the default was set on
+    Arm("x79_iq_prefetch_4096", "Fetch expert rows from memory further ahead (slower RAM)", "exact", {},
+        {"STRATA_IQ_PREFETCH": "4096"}, classes=("A", "B", "C"), backends=("cuda", "hip"), needs=("no_avx2",)),
+    Arm("x79_iq_prefetch_1024", "Fetch expert rows from memory a shorter way ahead", "exact", {},
+        {"STRATA_IQ_PREFETCH": "1024"}, classes=("A", "B", "C"), backends=("cuda", "hip"), needs=("no_avx2",),
+        deep_only=True),
 )
 
 #: The per-request settings (3.1, 4.1). They need no restart, so every one is tried before any restart (5).
@@ -198,6 +211,8 @@ class Context:
     model_gib: float = 0.0
     hybrid_cpu: bool = False
     logical_threads: int = 0
+    physical_cores: int = 0               # x79 fork: 0 = not known
+    cpu_avx2: bool | None = None          # x79 fork: None = not known
     arch: str | None = None               # e.g. gfx1201
     context_tokens: int = 32768
     goal: str = "speed"                   # speed | room
@@ -224,6 +239,9 @@ def condition_holds(name: str, ctx: Context) -> bool:
         "ram_bound": bool(ctx.ram_gib and ctx.model_gib and ctx.ram_gib - ctx.model_gib < 30),
         "ctx_ge_128k": ctx.context_tokens >= 98304,
         "long_prompts": ctx.context_tokens >= 65536 or ctx.use == "coding",
+        # x79 fork: two hardware threads per core on a CPU without efficiency cores; a CPU without AVX2
+        "smt_cpu": not ctx.hybrid_cpu and ctx.physical_cores > 0 and ctx.logical_threads >= 2 * ctx.physical_cores,
+        "no_avx2": ctx.cpu_avx2 is False or bool(f.get("no_avx2")),
     }.get(name, False)
 
 

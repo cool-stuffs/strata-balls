@@ -122,6 +122,7 @@ def parse_facts(text: str) -> dict[str, Any]:
     # the engine's low-RAM resident mode (--resident-experts) says so in its log; "resident experts" alone is the GPU cache's own wording
     facts["resident_ram"] = bool(re.search(r"resident ram mode|resident complement|resident [\d.]+ gib, pinned|low-ram mode", low))
     facts["hybrid_experts"] = "hybrid experts" in low or "hybrid:" in low
+    facts["no_avx2"] = "this cpu has no avx2" in low       # x79 fork: the older-CPU build says so at start
     facts["unknown_argument"] = bool(re.search(r"unknown argument|unrecognized (?:argument|option)", low))
     return facts
 

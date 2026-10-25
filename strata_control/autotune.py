@@ -876,8 +876,21 @@ def context_from_config(cfg: dict[str, Any], *, engine_backend: str | None, opts
         vram_mib=min((g["vram_total_mib"] for g in used if g.get("vram_total_mib")), default=0),
         ram_gib=int((mem.get("total_mib") or 0) // 1024), model_gib=model_gib_of(args),
         hybrid_cpu=bool(cpu.get("hybrid")), logical_threads=int(cpu.get("logical") or 0), arch=arch,
+        physical_cores=int(cpu.get("physical") or 0), cpu_avx2=cpu_has_avx2(),
         context_tokens=ctx_tokens, goal=opts.goal, use=opts.use, allow_placement=opts.allow_placement,
         allow_nonrepeatable=opts.allow_nonrepeatable, engine_flags=engine_flags, base_args=args)
+
+
+def cpu_has_avx2() -> bool | None:
+    """x79 fork: does this CPU have AVX2? From /proc/cpuinfo's flags (Linux); None where that cannot be read."""
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("flags"):
+                    return "avx2" in line.split(":", 1)[-1].split()
+    except OSError:
+        return None
+    return None
 
 
 # --------------------------------------------------------------------------- the short "still good?" re-check (8.3)

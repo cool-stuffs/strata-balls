@@ -206,6 +206,58 @@ class RulesTest(unittest.TestCase):
         self.assertIsNone(tune_knobs.dynamic_value("workers-1", c))
 
 
+class X79ArmsTest(unittest.TestCase):
+    """x79 fork: the SMT and prefetch arms are offered on an 8C/16T CPU without AVX2 and nowhere else."""
+
+    def test_offered_on_an_old_xeon(self):
+        ctx = make_ctx()
+        ctx.logical_threads, ctx.physical_cores, ctx.cpu_avx2 = 16, 8, False
+        ids = [p.arm.id for p in tune_knobs.plan_arms(ctx, mode="quick")[0]]
+        self.assertIn("x79_pool_smt", ids)
+        self.assertIn("x79_iq_prefetch_4096", ids)
+        self.assertNotIn("x79_iq_prefetch_1024", ids)               # thorough only
+        thorough = {p.arm.id: p for p in tune_knobs.plan_arms(ctx, mode="thorough")[0]}
+        self.assertIn("x79_iq_prefetch_1024", thorough)
+        self.assertEqual(thorough["x79_pool_smt"].args, {"--pool-affinity": "smt"})
+        self.assertEqual(thorough["x79_iq_prefetch_4096"].env, {"STRATA_IQ_PREFETCH": "4096"})
+        for a in ("x79_pool_smt", "x79_iq_prefetch_4096", "x79_iq_prefetch_1024"):
+            self.assertEqual(thorough[a].arm.answer, "exact")
+        # the user's other settings stay (Rule 1), and the measure setting is replaced, not doubled
+        base = BASE + ["--pool-affinity", "measure"]
+        argv = tune_knobs.apply_to_argv(base, thorough["x79_pool_smt"].args)
+        self.assertEqual(argv.count("--pool-affinity"), 1)
+        self.assertEqual(flag(argv, "--pool-affinity"), "smt")
+
+    def test_not_offered_elsewhere(self):
+        ctx = make_ctx()                                           # 12 threads, cores unknown, AVX2 unknown
+        ids = [p.arm.id for p in tune_knobs.plan_arms(ctx, mode="thorough")[0]]
+        self.assertFalse([i for i in ids if i.startswith("x79_")])
+        ctx.logical_threads, ctx.physical_cores, ctx.cpu_avx2 = 16, 8, True
+        ctx.hybrid_cpu = True                                      # P+E cores: no smt arm, AVX2: no prefetch arm
+        ids = [p.arm.id for p in tune_knobs.plan_arms(ctx, mode="thorough")[0]]
+        self.assertFalse([i for i in ids if i.startswith("x79_")])
+        ctx.hybrid_cpu, ctx.physical_cores = False, 16              # no SMT
+        ids = [p.arm.id for p in tune_knobs.plan_arms(ctx, mode="thorough")[0]]
+        self.assertNotIn("x79_pool_smt", ids)
+
+    def test_already_set_is_skipped(self):
+        ctx = make_ctx()
+        ctx.logical_threads, ctx.physical_cores, ctx.cpu_avx2 = 16, 8, False
+        ctx.base_args = BASE + ["--pool-affinity", "smt"]
+        arms, skipped = tune_knobs.plan_arms(ctx, mode="thorough")
+        self.assertNotIn("x79_pool_smt", [p.arm.id for p in arms])
+        self.assertIn("x79_pool_smt", [s["id"] for s in skipped])
+
+    def test_the_engine_log_says_no_avx2(self):
+        from strata_control.tune_session import parse_facts
+        f = parse_facts("strata generate: EXPERIMENTAL older-CPU build (ggml-cpu for avx): this CPU has no AVX2, so")
+        self.assertTrue(f["no_avx2"])
+        self.assertFalse(parse_facts("strata generate: ready")["no_avx2"])
+        ctx = make_ctx()
+        ctx.facts = {"workers": 6, "no_avx2": True}
+        self.assertTrue(tune_knobs.condition_holds("no_avx2", ctx))
+
+
 class TunerTest(unittest.TestCase):
     def test_finds_a_real_gain_and_changes_one_knob(self):
         model = speed_with({("--kv-resident", "65536"): 1.08})
