@@ -269,6 +269,24 @@ int main() {
         c = cpu::check_pool_cores({2, 3}, {{2, -1}, {3, -1}}, 0);
         expect(c.cpus.size() == 2 && c.warnings.empty(), "check: an unknown layout cannot tell siblings: no warning");
     }
+    {   // x79 fork: smt_pool_cores_from - every hardware thread but the host's core, one per core first, then the siblings
+        // Linux numbering of an 8-core/16-thread Xeon: cpu c and c + 8 are one core
+        std::vector<cpu::LogicalCpuInfo> lin;
+        for (int c = 0; c < 16; ++c) lin.push_back({c, (long) (c % 8)});
+        expect(cpu::smt_pool_cores_from(lin, 0) == std::vector<int>({1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15}),
+               "smt: Linux numbering, host on 0: its sibling 8 left out, cores first, then siblings");
+        expect(cpu::smt_pool_cores_from(lin, 8) == std::vector<int>({1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15}),
+               "smt: the host on the sibling leaves the same core out");
+        // Windows numbering: cpu 2k and 2k + 1 are one core
+        std::vector<cpu::LogicalCpuInfo> win2;
+        for (int c = 0; c < 8; ++c) win2.push_back({c, (long) (c / 2)});
+        expect(cpu::smt_pool_cores_from(win2, 0) == std::vector<int>({2, 4, 6, 3, 5, 7}), "smt: adjacent sibling numbering");
+        std::vector<cpu::LogicalCpuInfo> nosmt;
+        for (int c = 0; c < 8; ++c) nosmt.push_back({c, (long) c});
+        expect(cpu::smt_pool_cores_from(nosmt, 0).empty(), "smt: no SMT: empty");
+        expect(cpu::smt_pool_cores_from({{0, 0}, {1, -1}, {2, 1}, {3, 1}}, 0).empty(), "smt: an unknown core: empty");
+        expect(cpu::smt_pool_cores_from({}, 0).empty(), "smt: no layout: empty");
+    }
 
     if (g_fail) {
         std::fprintf(stderr, "pool_plan_test: %d failure(s)\n", g_fail);

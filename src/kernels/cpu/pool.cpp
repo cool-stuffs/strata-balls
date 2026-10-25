@@ -88,6 +88,12 @@ std::vector<int> g_pool_cores;   // --pool-cores: set once at start-up, before t
 void set_pool_cores(const std::vector<int>& cpus) { g_pool_cores = cpus; }
 const std::vector<int>& pool_cores_setting() { return g_pool_cores; }
 
+namespace {
+bool g_pool_cores_smt = false;   // x79 fork: the list is smt_pool_cores' (set before the pool exists, like the list)
+}  // namespace
+void set_pool_cores_smt(bool smt) { g_pool_cores_smt = smt; }
+bool pool_cores_smt() { return g_pool_cores_smt; }
+
 std::vector<LogicalCpuInfo> logical_cpu_layout() {
     std::vector<LogicalCpuInfo> out;
 #if defined(_WIN32)
@@ -135,6 +141,8 @@ std::vector<LogicalCpuInfo> logical_cpu_layout() {
 #endif
     return out;
 }
+
+std::vector<int> smt_pool_cores(int host_cpu) { return smt_pool_cores_from(logical_cpu_layout(), host_cpu); }
 
 static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affinity);
 
@@ -767,7 +775,9 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
         static std::atomic<bool> told{false};   // (a throw-away pool of --pool-affinity measure builds the same list again)
         const bool say = !told.exchange(true);
         if (say)
-            for (const std::string& w : chk.warnings) std::fprintf(stderr, "strata cpu pool: --pool-cores: %s\n", w.c_str());
+            for (const std::string& w : chk.warnings)
+                if (!(pool_cores_smt() && w.find("two hardware threads of one core") != std::string::npos))   // x79: asked for
+                    std::fprintf(stderr, "strata cpu pool: --pool-cores: %s\n", w.c_str());
         if (chk.cpus.empty()) {
             if (say)
                 std::fprintf(stderr, "strata cpu pool: --pool-cores: no usable logical processor in the list; the pool uses its "
@@ -942,6 +952,7 @@ std::string ExpertPool::placement_line() const {
     std::vector<int> on(topo_.worker_cores.begin(), topo_.worker_cores.begin() + (std::min)((size_t) n_, topo_.worker_cores.size()));
     std::string s = describe_worker_placement(on, topo_.host_core, layout_, explicit_cores_);
     if ((int) on.size() < n_) s += " (" + std::to_string(n_ - (int) on.size()) + " more workers run unpinned)";
+    if (explicit_cores_ && pool_cores_smt()) s += " [--pool-affinity smt: both hardware threads of a core on purpose]";
     return s;
 }
 

@@ -523,6 +523,8 @@ struct Options {
     /// --pool-affinity measure (opt-in, hybrid CPUs, native packs): `all` and `p-cores` are timed on this pack's
     /// own experts at start and the faster layout is taken (measure_pool_affinity)
     bool pool_measure = false;
+    /// x79 fork: --pool-affinity smt - the workers on every hardware thread of every core but the host's (smt_pool_cores)
+    bool pool_smt = false;
     /// --host-core first|last|sibling (STRATA_HOST_CORE): the host thread's core (see HostCore in pool.hpp)
     std::string host_core;
     /// --pool-cores LIST (STRATA_POOL_CORES; experimental, off by default): the logical processors the pool's workers are pinned to
@@ -1057,7 +1059,11 @@ void usage() {
                  "                       always), auto (hybrid CPUs: P-cores first, then their SMT siblings,\n"
                  "                       then E-cores) or p-cores (P-cores and their siblings only).  measure (opt-in,\n"
                  "                       hybrid CPUs, native packs): all and p-cores are timed on the pack's own experts\n"
-                 "                       at start (about a second) and the faster one is taken\n"
+                 "                       at start (about a second) and the faster one is taken; on an ordinary CPU with\n"
+                 "                       SMT (x79 fork) it times all against smt instead.  smt (x79 fork, not hybrid\n"
+                 "                       CPUs): a worker on every hardware thread of every core but the host's (one per\n"
+                 "                       core first, then the siblings) - older AVX1 CPUs whose expert rows are bound by\n"
+                 "                       the decode work rather than the RAM (Sandy/Ivy Bridge-EP).  STRATA_POOL_SMT=1 too\n"
                  "  --coupled-draft      enable coupled draft sampling for MTP drafter under sampling (STRATA_SPEC_COUPLED)\n"
                  "  --no-coupled-draft   disable coupled draft sampling (propose argmax drafts)\n"
                  "  --mmap-experts       R2.1: opt OUT of the resident expert arena, back to MapViewOfFile.\n"
@@ -2102,10 +2108,21 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
     using Clock = std::chrono::steady_clock;
     const cpu::ExpertLayout& lay = cpu::expert_layout();
     const cpu::CpuTopology topo = cpu::detect_cpu_topology(true, cpu::PoolAffinity::PCores);
+    // x79 fork: on an ordinary CPU with SMT the two layouts timed are all (one worker per physical core) and smt (every
+    // hardware thread but the host's core, smt_pool_cores); smt is taken when it is at least 3% faster
+    std::vector<int> smt;
     if (!topo.is_hybrid) {
-        std::fprintf(stderr, "strata generate: --pool-affinity measure: this CPU is not a hybrid one; the layout stays all\n");
-        return cpu::PoolAffinity::All;
+        if (!cpu::pool_cores_setting().empty() || workers > 0) {
+            std::fprintf(stderr, "strata generate: --pool-affinity measure: --pool-cores or --pool-workers is given; the layout stays as set\n");
+            return cpu::PoolAffinity::All;
+        }
+        smt = cpu::smt_pool_cores(cpu::planned_host_core(cpu::PoolAffinity::All));
+        if (smt.empty()) {
+            std::fprintf(stderr, "strata generate: --pool-affinity measure: this CPU is neither a hybrid one nor has SMT; the layout stays all\n");
+            return cpu::PoolAffinity::All;
+        }
     }
+    const bool smt_arm = !topo.is_hybrid;
     constexpr int kExperts = 2, kTok = 4, kRounds = 10, kBlocks = 3;
     const int64_t nl = lay.n_layers;
     std::vector<const uint8_t*> blobs((size_t) nl * kExperts, nullptr);
@@ -2135,6 +2152,10 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
         }
     int n_workers[2] = {0, 0};
     auto block = [&](cpu::PoolAffinity aff, int which) -> double {
+        if (smt_arm) {   // which 1 = the smt layout, given to the pool as its core list
+            cpu::set_pool_cores_smt(which == 1);
+            cpu::set_pool_cores(which == 1 ? smt : std::vector<int>{});
+        }
         cpu::ExpertPool pool(workers, /*pin=*/true, host_works, aff, tasks);
         n_workers[which] = pool.workers();
         const int host = cpu::planned_host_core(aff);
@@ -2166,11 +2187,21 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
     double all_ms[kBlocks], p_ms[kBlocks];
     for (int b = 0; b < kBlocks; ++b) {
         all_ms[b] = block(cpu::PoolAffinity::All, 0);
-        p_ms[b] = block(cpu::PoolAffinity::PCores, 1);
+        p_ms[b] = block(smt_arm ? cpu::PoolAffinity::All : cpu::PoolAffinity::PCores, 1);
     }
     std::sort(all_ms, all_ms + kBlocks);
     std::sort(p_ms, p_ms + kBlocks);
     const double a = all_ms[kBlocks / 2], p = p_ms[kBlocks / 2];
+    if (smt_arm) {
+        const bool take_smt = p < a * 0.97;
+        cpu::set_pool_cores_smt(take_smt);
+        cpu::set_pool_cores(take_smt ? smt : std::vector<int>{});
+        std::fprintf(stderr, "strata generate: --pool-affinity measure: %d experts x %d tokens per layer over %lld layers: "
+                             "all (%d workers) %.2f ms, smt (%d workers on %s) %.2f ms (medians of %d) -> %s\n",
+                     kExperts, kTok, (long long) nl, n_workers[0], a, n_workers[1], cpu::format_cpu_list(smt).c_str(), p, kBlocks,
+                     take_smt ? "smt" : "all");
+        return cpu::PoolAffinity::All;
+    }
     const bool take_p = p <= a * 1.10;
     std::fprintf(stderr, "strata generate: --pool-affinity measure: %d experts x %d tokens per layer over %lld layers: "
                          "all (%d workers) %.2f ms, p-cores (%d workers) %.2f ms (medians of %d) -> %s\n",
@@ -2553,8 +2584,9 @@ int main(int argc, char** argv) {
             else if (v == "p-cores" || v == "pcores") o.pool_affinity = strata::kernels::cpu::PoolAffinity::PCores;
             else if (v == "all") o.pool_affinity = strata::kernels::cpu::PoolAffinity::All;
             else if (v == "measure") o.pool_measure = true;
+            else if (v == "smt") o.pool_smt = true;
             else {
-                std::fprintf(stderr, "strata generate: unknown --pool-affinity value '%s' (expected auto, p-cores, all or measure)\n", v.c_str());
+                std::fprintf(stderr, "strata generate: unknown --pool-affinity value '%s' (expected auto, p-cores, all, smt or measure)\n", v.c_str());
                 return 2;
             }
         }
@@ -2928,6 +2960,31 @@ int main(int argc, char** argv) {
             std::string perr;
             if (strata::kernels::cpu::parse_pool_cores(pc, cpus, perr)) strata::kernels::cpu::set_pool_cores(cpus);
             else std::fprintf(stderr, "strata generate: --pool-cores: %s; the pool uses its default placement\n", perr.c_str());
+        }
+    }
+    if (const char* e = std::getenv("STRATA_POOL_SMT"); e && e[0] == '1') o.pool_smt = true;
+    if (o.pool_smt) {   // x79 fork: --pool-affinity smt, before the pool is built (a --pool-cores list wins)
+        namespace cpu = strata::kernels::cpu;
+        if (!cpu::pool_cores_setting().empty()) {
+            std::fprintf(stderr, "strata generate: --pool-affinity smt: a --pool-cores list is given; it is used instead\n");
+        } else if (cpu::detect_cpu_topology(true, cpu::PoolAffinity::PCores).is_hybrid) {
+            std::fprintf(stderr, "strata generate: --pool-affinity smt is for CPUs that are not hybrid ones; the default placement stays "
+                                 "(--pool-affinity auto or measure there)\n");
+        } else {
+            const std::vector<int> smt = cpu::smt_pool_cores(cpu::planned_host_core(cpu::PoolAffinity::All));
+            if (smt.empty()) {
+                std::fprintf(stderr, "strata generate: --pool-affinity smt: no SMT here (or no core layout); the default placement stays\n");
+            } else {
+                cpu::set_pool_cores_smt(true);
+                cpu::set_pool_cores(smt);
+                std::fprintf(stderr, "strata generate: --pool-affinity smt: workers on logical processors %s (every hardware thread "
+                                     "but the host's core)%s\n", cpu::format_cpu_list(smt).c_str(),
+                             o.pool_workers > 0 ? "; --pool-workers keeps its count" : "");
+            }
+        }
+        if (o.pool_measure) {
+            std::fprintf(stderr, "strata generate: --pool-affinity smt and measure: smt is kept, nothing is measured\n");
+            o.pool_measure = false;
         }
     }
     {   // --aux-cpus / STRATA_AUX_CPUS: read the CPUs this process may use now, before any thread is pinned; the plan

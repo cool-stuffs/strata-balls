@@ -233,6 +233,43 @@ struct PoolCoresCheck {
     std::vector<std::string> warnings;
 };
 
+/// x79 fork: smt_pool_cores (pool.hpp) on a given layout - every logical processor of every physical core but the one
+/// `host_cpu` is on, the first processor of every core first (in the order the layout lists the cores), then the second
+/// of every core, ...  Empty when a processor's core is unknown or no core has two of them.
+inline std::vector<int> smt_pool_cores_from(const std::vector<LogicalCpuInfo>& layout, int host_cpu) {
+    std::vector<int> out;
+    long host_core = -2;
+    for (const auto& l : layout) {
+        if (l.core < 0) return out;   // no core layout: nothing is guessed
+        if (l.cpu == host_cpu) host_core = l.core;
+    }
+    std::vector<long> cores;
+    std::vector<std::vector<int>> cpus;
+    for (const auto& l : layout) {
+        if (l.core == host_core) continue;
+        const auto it = std::find(cores.begin(), cores.end(), l.core);
+        if (it == cores.end()) {
+            cores.push_back(l.core);
+            cpus.push_back({l.cpu});
+        } else {
+            cpus[(size_t) (it - cores.begin())].push_back(l.cpu);
+        }
+    }
+    bool smt = false;
+    for (const auto& c : cpus) smt = smt || c.size() > 1;
+    if (!smt) return out;
+    for (size_t k = 0;; ++k) {
+        bool any = false;
+        for (const auto& c : cpus)
+            if (k < c.size()) {
+                out.push_back(c[k]);
+                any = true;
+            }
+        if (!any) break;
+    }
+    return out;
+}
+
 inline PoolCoresCheck check_pool_cores(const std::vector<int>& list, const std::vector<LogicalCpuInfo>& layout, int host_cpu) {
     PoolCoresCheck r;
     auto find = [&](int cpu) -> const LogicalCpuInfo* {

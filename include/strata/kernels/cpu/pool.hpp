@@ -121,6 +121,16 @@ HostCore host_core_setting();
 void set_pool_cores(const std::vector<int>& cpus);
 const std::vector<int>& pool_cores_setting();
 
+/// x79 fork, `--pool-affinity smt` (and the SMT arm of `--pool-affinity measure` on a CPU that is not a hybrid one):
+/// every logical processor of every physical core but the host's - first one per core in the OS's order (the
+/// default placement), then their SMT siblings - for an older CPU whose i-quant expert rows are bound by the core's
+/// decode work, not the RAM (Sandy/Ivy Bridge AVX1).  Empty when the OS gives no core layout or no core has two
+/// hardware threads.  `host_cpu`: the host thread's logical processor (planned_host_core()); its core is left out.
+std::vector<int> smt_pool_cores(int host_cpu);
+/// The list came from smt_pool_cores: the pool does not warn about the SMT pairs in it (it asked for them).
+void set_pool_cores_smt(bool smt);
+bool pool_cores_smt();
+
 /// Every logical processor this process may run on and the physical core it belongs to (see LogicalCpuInfo).  Empty when
 /// the system does not say (macOS, a sandbox without the topology).
 std::vector<LogicalCpuInfo> logical_cpu_layout();
