@@ -64,6 +64,14 @@ std::optional<HostMemoryReading> sample_host_memory();
 
 std::optional<uint64_t> available_host_bytes();
 
+/// x79 fork: file pages that a CUDA registration pins without an mlock (the mapped expert arena of --mlock-experts when
+/// the memlock limit refuses the lock) stay on the kernel's file LRU lists, so MemAvailable counts them as reclaimable
+/// although nothing can reclaim them - 47 GB of "available" RAM that is not.  sample_host_memory() takes them off its
+/// `available`, so the conversation cache, parking and session saves are sized from the RAM that is really there.
+/// (mlock'ed pages need no correction: the kernel moves them to the unevictable list, which MemAvailable leaves out.)
+void set_pinned_file_bytes(uint64_t bytes);
+uint64_t pinned_file_bytes();
+
 /// #3493: the conversation cache budget (MiB) --serve uses when --conversation-cache-mib was not given, from the RAM that is available
 /// once the model is loaded: 40% of what is left above the parking floor, at most 8192 (four 100K-token agent conversations were
 /// parked in 8 GiB in the report), in steps of 256, and 0 (off) when less than 1024 would be left to give.  Unknown telemetry: 0.

@@ -1063,6 +1063,12 @@ void usage() {
                  "  --mmap-experts       R2.1: opt OUT of the resident expert arena, back to MapViewOfFile.\n"
                  "                       The A/B arm: the mmap's rate depends on the OS page cache holding\n"
                  "                       34 GB, and measured 71.97 vs 34.78 ms/token cold vs warm.\n"
+                 "  --mlock-experts      Linux (x79 fork): the expert arena is experts.bin mapped, mlock'ed and\n"
+                 "                       registered with the GPU (mapped, read-only) instead of a pinned copy: the\n"
+                 "                       same pinned experts for the pool, the swaps and --pcie-frac, but a restart\n"
+                 "                       locks them from the page cache in seconds.  The first start writes experts.bin\n"
+                 "                       (the experts' size) into the pack.  = STRATA_ARENA_MMAP=1 STRATA_ARENA_MLOCK=1;\n"
+                 "                       needs `ulimit -l unlimited` (or the hard limit raised)\n"
                  "  --shared-expert-arena FILE  Linux: back the resident arena with one MAP_SHARED file.\n"
                  "                       Put this file on /dev/shm, not ordinary SSD storage.\n"
                  "                       A small header binds an existing backing file to the same pack.\n"
@@ -2757,6 +2763,16 @@ int main(int argc, char** argv) {
             o.expert_profile_save_min = std::atof(next("--expert-profile-save-every"));
         else if (a == "--gpu-stages") o.gpu_stages = true;
         else if (a == "--mmap-experts") o.mmap_experts = true;
+        else if (a == "--mlock-experts") {
+            // x79 fork: the expert arena as a locked, GPU-registered mapping of experts.bin (STRATA_ARENA_MMAP=1 +
+            // STRATA_ARENA_MLOCK=1): the first start writes experts.bin, later ones lock it from the page cache
+#if defined(__linux__)
+            setenv("STRATA_ARENA_MMAP", "1", 1);
+            setenv("STRATA_ARENA_MLOCK", "1", 1);
+#else
+            std::fprintf(stderr, "strata generate: --mlock-experts is Linux only; ignored\n");
+#endif
+        }
         else if (a == "--shared-expert-arena") o.shared_expert_arena = next("--shared-expert-arena");
         else if (a == "--resident-cpu-experts") o.resident_cpu_experts = o.resident_cpu_explicit = true;
         else if (a == "--resident-experts") {

@@ -277,6 +277,13 @@ std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& path
     return combine(available, total, cg, explicit_limit);
 }
 
+namespace {
+std::atomic<uint64_t> g_pinned_file_bytes{0};
+}
+
+void set_pinned_file_bytes(uint64_t bytes) { g_pinned_file_bytes.store(bytes, std::memory_order_relaxed); }
+uint64_t pinned_file_bytes() { return g_pinned_file_bytes.load(std::memory_order_relaxed); }
+
 std::optional<HostMemoryReading> sample_host_memory() {
 #if defined(_WIN32)
     MEMORYSTATUSEX status{};
@@ -285,7 +292,12 @@ std::optional<HostMemoryReading> sample_host_memory() {
     if (!GlobalMemoryStatusEx(&status)) return {};
     return combine(std::min<uint64_t>(status.ullAvailPhys, status.ullAvailPageFile), status.ullTotalPhys, CgroupScan{}, memory_limit_bytes());
 #elif defined(__linux__)
-    return sample_host_memory(MemoryProbePaths{}, memory_limit_bytes());
+    auto reading = sample_host_memory(MemoryProbePaths{}, memory_limit_bytes());
+    if (reading) {   // x79 fork: see set_pinned_file_bytes()
+        const uint64_t pinned = pinned_file_bytes();
+        reading->available = reading->available > pinned ? reading->available - pinned : 0;
+    }
+    return reading;
 #else
     return {};
 #endif

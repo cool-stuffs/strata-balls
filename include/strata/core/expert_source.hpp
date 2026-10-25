@@ -1304,6 +1304,12 @@ private:
     void* arena_ = nullptr;          ///< the PinnedArena, owned
     void* map_ = nullptr;            ///< STRATA_ARENA_MMAP: the arena file, mapped read-only (not the PinnedArena)
     uint64_t map_bytes_ = 0;
+    bool map_locked_ = false;        ///< x79 fork, STRATA_ARENA_MLOCK: the mapped file is mlock'ed
+    bool map_registered_ = false;    ///< ... and registered with CUDA (mapped, read-only)
+#if defined(__linux__)
+    static bool arena_mlock_on();
+    void lock_map(const std::string& path);   ///< STRATA_ARENA_MLOCK: fault in, lock, register (see the .cpp)
+#endif
     std::vector<const uint8_t*> dev_slice_;   ///< device alias of each registered slice (or of the whole range)
     uint64_t slice_bytes_ = 0;
     const uint8_t* base_ = nullptr;

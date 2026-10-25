@@ -9,6 +9,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 
 #include "strata/core/pinned.hpp"
+#include "strata/core/conversation_memory.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/quantize_act.hpp"
@@ -58,6 +59,7 @@
 #include <cerrno>
 #include <linux/aio_abi.h>   // the kernel's own asynchronous reads (io_submit): no library, allowed by Docker's seccomp
 #include <sched.h>
+#include <sys/resource.h>   // x79 fork: RLIMIT_MEMLOCK for STRATA_ARENA_MLOCK
 #include <sys/syscall.h>
 #endif
 
@@ -5677,6 +5679,249 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
 
 ArenaExpertSource::~ArenaExpertSource() { close(); }
 
+#if defined(__linux__)
+// ---- x79 fork: STRATA_ARENA_MLOCK=1 (with STRATA_ARENA_MMAP=1, or --mlock-experts) ----------------------------------
+// The mapped arena file (experts.bin in the arena layout, written by the first STRATA_ARENA_MMAP start) is faulted in
+// on several threads, mlock'ed, and registered with CUDA (mapped + read-only) - so the CPU pool, the adaptive swaps and
+// the PCIe share (--pcie-frac) see the same pinned, never-evicted experts as with the default pinned arena.  The
+// difference is the start: the locked pages ARE the page cache, so after a restart they are still there and the load is
+// a few seconds of locking instead of a 47 GB copy (the pinned arena and a cached copy of its source do not both fit
+// in a 64 GB PC, so every start of the default arena re-reads the drive).  Recommend, never force: a missing memlock
+// limit, too little RAM or a refused registration each leave the mapping as it was (STRATA_ARENA_MMAP's behaviour),
+// with a line that says why.
+bool ArenaExpertSource::arena_mlock_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_ARENA_MLOCK"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+
+void ArenaExpertSource::lock_map(const std::string& path) {
+    const uint64_t bytes = map_bytes_;
+    const double gib = 1073741824.0;
+    const long pg = sysconf(_SC_PAGESIZE);
+    const uint64_t page = pg > 0 ? (uint64_t) pg : 4096;
+    // 1. the memlock limit: raise the soft limit to the hard one when that is enough (CAP_IPC_LOCK, root, needs none)
+    struct rlimit rl{};
+    if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < bytes &&
+        (rl.rlim_max == RLIM_INFINITY || rl.rlim_max >= bytes)) {
+        rl.rlim_cur = rl.rlim_max;
+        (void) setrlimit(RLIMIT_MEMLOCK, &rl);
+    }
+    // can the whole map be mlock'ed?  Then the reading below locks each piece as soon as it is in RAM (step 3)
+    const bool lock_pieces = getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && (rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur >= bytes);
+    // 2. the RAM: what is not in the page cache yet has to come from the drive and take RAM that is available now
+    uint64_t resident = 0;
+    {
+        constexpr uint64_t kChunk = 1ull << 30;
+        std::vector<unsigned char> vec;
+        for (uint64_t off = 0; off < bytes; off += kChunk) {
+            const uint64_t len = std::min(kChunk, bytes - off);
+            vec.assign((size_t) ((len + page - 1) / page), 0);
+            if (mincore((uint8_t*) map_ + off, (size_t) len, vec.data()) != 0) { resident = 0; break; }
+            for (unsigned char c : vec) resident += (c & 1) ? page : 0;
+        }
+        resident = std::min(resident, bytes);
+    }
+    const uint64_t to_read = bytes - resident;
+    const uint64_t headroom = [] {
+        const char* v = std::getenv("STRATA_ARENA_MLOCK_HEADROOM_GIB");
+        return (uint64_t) ((v != nullptr && std::atof(v) >= 0.0 ? std::atof(v) : 2.0) * 1073741824.0);
+    }();
+    if (detail::HostMemory hm; to_read > 0 && detail::host_available_memory(hm) && hm.available < to_read + headroom) {
+        char buf[400];
+        std::snprintf(buf, sizeof buf, "; NOT locked: %.2f GiB would have to be read in but %.2f GiB of RAM is available "
+                                       "(%.1f GiB kept free, STRATA_ARENA_MLOCK_HEADROOM_GIB)",
+                      (double) to_read / gib, (double) hm.available / gib, (double) headroom / gib);
+        note_ += buf;
+        return;
+    }
+    // 3. read in what is not in the page cache yet, then fault the mapping in on several threads (mlock alone brings a
+    // cold file in one page at a time from one thread).  The reading is preads of 8 MiB taken in file order by a few
+    // threads: page faults and MADV_WILLNEED leave the request size to the drive's read-ahead (read_ahead_kb, 128 KiB
+    // by default), which a SATA drive serves at a fraction of its speed; 8 MiB requests in order are what it is fastest
+    // at.  Chunks the page cache already holds are skipped (mincore), so a warm restart reads nothing.
+    // STRATA_ARENA_READERS=N sets the threads (default 4, 1..16); 0 = the page faults alone (the first version).
+    const auto t0 = std::chrono::steady_clock::now();
+    const int readers = [] {
+        const char* v = std::getenv("STRATA_ARENA_READERS");
+        return v != nullptr && v[0] != '\0' ? std::max(0, std::min(16, std::atoi(v))) : 4;
+    }();
+    std::string read_msg;
+    if (to_read > 0 && readers > 0) {
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            read_msg = std::string(", by page faults (cannot open it for reading: ") + std::strerror(errno) + ")";
+        } else {
+            (void) posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+            constexpr uint64_t kChunk = 8ull << 20;
+            const uint64_t chunks = (bytes + kChunk - 1) / kChunk;
+            std::atomic<uint64_t> next{0}, got{0};
+            std::atomic<int> bad{0};
+            // x79 fork: lock as it goes (when the memlock limit allows the whole map).  A restart finds most of the
+            // file cached but nothing of it locked: every piece read from the drive takes RAM, and the kernel then
+            // evicts the oldest cached pages - the rest of this same file, ahead of the reader - so a start that
+            // had 2.6 GiB to read read 20 GiB.  The pieces already cached are locked first (seconds), the missing
+            // ones right after they are read; the RAM they need then comes from other files' pages.
+            std::vector<uint8_t> locked((size_t) chunks, 0);
+            std::atomic<bool> may_lock{lock_pieces};
+            if (lock_pieces) {
+                std::atomic<uint64_t> nx{0};
+                auto pre = [&] {
+                    std::vector<unsigned char> vec((size_t) (kChunk / page));
+                    for (uint64_t i; may_lock.load(std::memory_order_relaxed) && (i = nx.fetch_add(1)) < chunks;) {
+                        const uint64_t off = i * kChunk, len = std::min(kChunk, bytes - off);
+                        const size_t np = (size_t) ((len + page - 1) / page);
+                        if (mincore((uint8_t*) map_ + off, (size_t) len, vec.data()) != 0 ||
+                            !std::all_of(vec.begin(), vec.begin() + (std::ptrdiff_t) np, [](unsigned char c) { return (c & 1) != 0; }))
+                            continue;
+                        if (mlock((uint8_t*) map_ + off, (size_t) len) == 0) locked[(size_t) i] = 1;
+                        else may_lock.store(false);
+                    }
+                };
+                std::vector<std::thread> pp;
+                for (int t = 0; t < readers; ++t) pp.emplace_back(pre);
+                for (auto& t : pp) t.join();
+            }
+            auto reader = [&] {
+                std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[kChunk]);
+                std::vector<unsigned char> vec((size_t) (kChunk / page));
+                if (!buf) { bad.store(ENOMEM); return; }
+                for (uint64_t i; bad.load(std::memory_order_relaxed) == 0 && (i = next.fetch_add(1)) < chunks;) {
+                    if (locked[(size_t) i]) continue;   // cached and locked above
+                    const uint64_t off = i * kChunk, len = std::min(kChunk, bytes - off);
+                    const size_t np = (size_t) ((len + page - 1) / page);
+                    const bool cached = mincore((uint8_t*) map_ + off, (size_t) len, vec.data()) == 0 &&
+                        std::all_of(vec.begin(), vec.begin() + (std::ptrdiff_t) np, [](unsigned char c) { return (c & 1) != 0; });
+                    if (cached) {
+                        if (may_lock.load(std::memory_order_relaxed) && mlock((uint8_t*) map_ + off, (size_t) len) != 0)
+                            may_lock.store(false);
+                        continue;
+                    }
+                    uint64_t done = 0;
+                    while (done < len) {
+                        const ssize_t r = ::pread(fd, buf.get(), (size_t) (len - done), (off_t) (off + done));
+                        if (r < 0 && errno == EINTR) continue;
+                        if (r <= 0) { bad.store(r < 0 ? errno : EIO); break; }
+                        done += (uint64_t) r;
+                    }
+                    got.fetch_add(done, std::memory_order_relaxed);
+                    if (done == len && may_lock.load(std::memory_order_relaxed) &&
+                        mlock((uint8_t*) map_ + off, (size_t) len) != 0)
+                        may_lock.store(false);   // the whole-map mlock below then says why
+                }
+            };
+            std::vector<std::thread> pool;
+            for (int t = 0; t < readers; ++t) pool.emplace_back(reader);
+            for (auto& t : pool) t.join();
+            ::close(fd);
+            const double s_read = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            char rb[320];
+            if (bad.load() != 0)
+                std::snprintf(rb, sizeof rb, ", the rest by page faults (reading it stopped: %s)", std::strerror(bad.load()));
+            else
+                std::snprintf(rb, sizeof rb, ", read %.2f GiB in %.1f s = %.0f MB/s on %d threads (STRATA_ARENA_READERS)%s",
+                              (double) got.load() / gib, s_read, s_read > 0.0 ? (double) got.load() / 1e6 / s_read : 0.0, readers,
+                              lock_pieces ? (may_lock.load() ? ", locked as read" : ", locking as read stopped")
+                                          : ", not locked as read (memlock limit)");
+            read_msg = rb;
+        }
+    } else if (to_read > 0) {
+        read_msg = ", by page faults (STRATA_ARENA_READERS=0)";
+        (void) madvise(map_, (size_t) bytes, MADV_WILLNEED);
+    }
+    {
+        constexpr uint64_t kPiece = 64ull << 20;
+        const uint64_t pieces = (bytes + kPiece - 1) / kPiece;
+        const unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+        std::atomic<uint64_t> next{0};
+        const uint8_t* b = (const uint8_t*) map_;
+        auto touch = [&] {
+            uint8_t sink = 0;
+            for (uint64_t i; (i = next.fetch_add(1)) < pieces;)
+                for (uint64_t o = i * kPiece, e = std::min(bytes, o + kPiece); o < e; o += page)
+                    sink = (uint8_t) (sink + *(const volatile uint8_t*) (b + o));
+            (void) sink;
+        };
+        std::vector<std::thread> pool;
+        for (unsigned t = 0; t < threads; ++t) pool.emplace_back(touch);
+        for (auto& t : pool) t.join();
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    // 4. the lock.  A refused mlock is not the end: the CUDA registration below pins the same pages through the driver
+    // (not charged to the memlock limit), which keeps them resident just as well
+    std::string lock_msg = "mlock'ed";
+    if (mlock(map_, (size_t) bytes) == 0) {
+        map_locked_ = true;
+    } else {
+        const int e = errno;
+        getrlimit(RLIMIT_MEMLOCK, &rl);
+        const std::string lim = rl.rlim_cur == RLIM_INFINITY ? std::string("unlimited")
+                                                              : std::to_string((unsigned long long) rl.rlim_cur >> 20) + " MiB";
+        lock_msg = std::string("NOT mlock'ed (") + std::strerror(e) + "; the memlock limit is " + lim +
+                   ": `ulimit -l unlimited` in the shell that starts Strata, which needs the hard limit raised - "
+                   "/etc/security/limits.conf `<user> - memlock unlimited`, or LimitMEMLOCK=infinity in a systemd unit)";
+    }
+    const auto t2 = std::chrono::steady_clock::now();
+    // 5. the CUDA registration: mapped (the PCIe share reads the experts through it) and read-only (a PROT_READ file
+    // mapping cannot be registered writable); without it the swaps copy through the driver's staging, still correct
+    std::string reg = "not registered with the GPU";
+    {
+        unsigned flags = cudaHostRegisterPortable | cudaHostRegisterMapped | cudaHostRegisterReadOnly;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        int dev = 0, ro = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            flags = 0;
+            reg += " (no CUDA device)";
+        } else if (cudaDeviceGetAttribute(&ro, cudaDevAttrHostRegisterReadOnlySupported, dev) != cudaSuccess || ro == 0) {
+            (void) cudaGetLastError();
+            flags = 0;
+            reg += " (this GPU / driver cannot register read-only host memory)";
+        }
+#endif
+        if (flags != 0) {
+            const cudaError_t ce = cudaHostRegister(map_, (size_t) bytes, flags);
+            if (ce == cudaSuccess) {
+                void* d = nullptr;
+                if (cudaHostGetDevicePointer(&d, map_, 0) == cudaSuccess && d != nullptr) {
+                    map_registered_ = true;
+                    pinned_bytes_ = bytes;
+                    dev_slice_.assign(1, (const uint8_t*) d);
+                    slice_bytes_ = 0;
+                    ranges_ = false;
+                    reg = "registered with the GPU (mapped, read-only: pinned, the PCIe share and direct swaps work)";
+                } else {
+                    (void) cudaGetLastError();
+                    (void) cudaHostUnregister(map_);
+                    (void) cudaGetLastError();
+                    reg += " (no device pointer for it)";
+                }
+            } else {
+                (void) cudaGetLastError();
+                reg += std::string(" (") + cudaGetErrorString(ce) + ")";
+            }
+        }
+    }
+    const auto t3 = std::chrono::steady_clock::now();
+    const double s_touch = std::chrono::duration<double>(t1 - t0).count();
+    const double s_lock = std::chrono::duration<double>(t2 - t1).count();
+    const double s_reg = std::chrono::duration<double>(t3 - t2).count();
+    if (!map_locked_ && !map_registered_) {   // neither: the plain mapping, as STRATA_ARENA_MMAP alone (pages faulted in)
+        note_ += "; NOT locked: " + lock_msg + "; " + reg + " - the pages are faulted in but may be evicted";
+        return;
+    }
+    // the registration pins the pages but leaves them on the file LRU, where MemAvailable counts them as free: Strata's
+    // RAM checks (conversation cache, parking, session saves) take them off again; mlock'ed pages need no correction
+    strata::core::set_pinned_file_bytes(map_registered_ && !map_locked_ ? bytes : 0);
+    char buf[1400];
+    std::snprintf(buf, sizeof buf, "mapped from %s, kept resident (STRATA_ARENA_MLOCK): %.2f GiB, %.2f GiB of it read from "
+                                   "the drive (%.1f s%s); %s (%.1f s); %s (%.1f s)",
+                  path.c_str(), (double) bytes / gib, (double) to_read / gib, s_touch, read_msg.c_str(), lock_msg.c_str(), s_lock, reg.c_str(), s_reg);
+    note_ = buf;
+    gib_per_s_ = s_touch > 0.0 && to_read > 0 ? (double) to_read / gib / s_touch : 0.0;
+    load_seconds_ = s_touch + s_lock + s_reg;
+}
+#endif
+
 bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, int threads,
                              std::string& err, uint64_t max_pinned_bytes,
                              const std::string& shared_arena_file) {
@@ -5751,6 +5996,9 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             note_ = "mapped read-only from " + path + " (STRATA_ARENA_MMAP: not locked, not pinned)";
             gib_per_s_ = 0.0;
             load_seconds_ = load_read_s_ = load_copy_s_ = 0.0;
+#if defined(__linux__)
+            if (arena_mlock_on()) lock_map(path);   // x79 fork: locked + registered, like the pinned arena
+#endif
             record_inputs(path, gguf_, lay, from_gguf);   // session files: the mapped experts.bin is a model input
             return true;
         }
@@ -5931,6 +6179,16 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     // the first start: write experts.bin for the mapped starts after this one - only when the drive has room for it
     // and 2 GiB more (a full drive fails other writes too); otherwise this start says so and runs pinned as before
     std::error_code space_ec;
+    if (arena_mmap && from_gguf) {
+        // x79 fork: an experts.bin.tmp left by a start that was stopped while writing (the server's READY timeout, a
+        // Ctrl+C) holds up to the whole file's size on the drive and would make the room check below fail
+        std::error_code rm_ec;
+        const std::string stale = path + ".tmp";
+        const auto stale_bytes = std::filesystem::file_size(stale, rm_ec);
+        if (!rm_ec && std::filesystem::remove(stale, rm_ec))
+            std::fprintf(stderr, "strata generate: STRATA_ARENA_MMAP: removed %s (%.1f GiB) left by a start that did not "
+                                 "finish writing it\n", stale.c_str(), (double) stale_bytes / 1073741824.0);
+    }
     const uint64_t free_disk = arena_mmap && from_gguf ? (uint64_t) std::filesystem::space(
         std::filesystem::path(path).parent_path(), space_ec).available : 0;
     const bool room = !space_ec && free_disk >= want + (uint64_t) blob + (2ull << 30);
@@ -5940,8 +6198,45 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
                      (double) free_disk / 1073741824.0, (double) (want + (uint64_t) blob) / 1073741824.0);
     if (arena_mmap && from_gguf && room) {
         const std::string tmp = path + ".tmp";
-        std::FILE* f = std::fopen(tmp.c_str(), "wb");
-        bool ok = f != nullptr && std::fwrite(a->data(), 1, (size_t) want, f) == (size_t) want;
+        // x79 fork: say it before it starts - the write is the size of the experts and runs at the drive's speed, so
+        // a first start can be quiet for many minutes here (and must not be stopped: the next start would write again)
+        std::fprintf(stderr, "strata generate: STRATA_ARENA_MMAP: writing %s (%.1f GiB, once: the next starts map and lock "
+                             "it) - this takes as long as the drive needs for that, do not stop the engine now\n",
+                     path.c_str(), (double) (want + (uint64_t) blob) / 1073741824.0);
+        const auto tw0 = std::chrono::steady_clock::now();
+        // x79 fork: the page-aligned bulk is written with O_DIRECT in 64 MiB pieces - the pinned arena leaves little RAM
+        // for the page cache, and a buffered write of 47 GB through it is throttled and evicts everything else cached;
+        // the tail and the padding go through the buffered stream below.  Any refusal (a filesystem without O_DIRECT,
+        // memory the kernel cannot DMA from) falls back to the buffered write of the whole file, as before.
+        uint64_t direct_done = 0;
+        int werr = 0;
+        const char* wd_env = std::getenv("STRATA_ARENA_WRITE_DIRECT");
+        const uint64_t direct_bytes = want & ~(uint64_t) 4095;
+        if ((wd_env == nullptr || wd_env[0] != '0') && ((uintptr_t) a->data() & 4095) == 0 && direct_bytes > 0) {
+            const int dfd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT | O_CLOEXEC, 0644);
+            if (dfd >= 0) {
+                constexpr uint64_t kPiece = 64ull << 20;
+                while (direct_done < direct_bytes) {
+                    const size_t len = (size_t) std::min(kPiece, direct_bytes - direct_done);
+                    const ssize_t r = ::pwrite(dfd, a->data() + direct_done, len, (off_t) direct_done);
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r <= 0 || ((uint64_t) r & 4095) != 0) {   // a short write off a 4 KiB boundary: buffered instead
+                        werr = r < 0 ? errno : EIO;
+                        break;
+                    }
+                    direct_done += (uint64_t) r;
+                }
+                if (::close(dfd) != 0 && werr == 0) werr = errno;
+                if (werr != 0 || direct_done != direct_bytes) {
+                    std::fprintf(stderr, "strata generate: STRATA_ARENA_MMAP: the O_DIRECT write stopped at %.1f GiB (%s); "
+                                         "writing it buffered instead\n", (double) direct_done / 1073741824.0, std::strerror(werr != 0 ? werr : EIO));
+                    direct_done = 0;
+                }
+            }
+        }
+        std::FILE* f = std::fopen(tmp.c_str(), direct_done > 0 ? "r+b" : "wb");
+        bool ok = f != nullptr && (direct_done == 0 || std::fseek(f, (long) direct_done, SEEK_SET) == 0) &&
+                  std::fwrite(a->data() + direct_done, 1, (size_t) (want - direct_done), f) == (size_t) (want - direct_done);
         if (ok) {
             std::vector<uint8_t> pad((size_t) blob, 0);
             ok = std::fwrite(pad.data(), 1, pad.size(), f) == pad.size();
@@ -5949,8 +6244,11 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         if (f) ok = std::fclose(f) == 0 && ok;
         if (ok) ok = std::rename(tmp.c_str(), path.c_str()) == 0;
         if (!ok) std::remove(tmp.c_str());
-        std::fprintf(stderr, "strata generate: STRATA_ARENA_MMAP: %s %s (the next start maps it)\n",
-                     ok ? "wrote" : "could NOT write", path.c_str());
+        const double tw = std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
+        std::fprintf(stderr, "strata generate: STRATA_ARENA_MMAP: %s %s in %.0f s (%.2f GiB/s%s; the next start maps it)\n",
+                     ok ? "wrote" : "could NOT write", path.c_str(), tw,
+                     tw > 0.0 ? (double) (want + (uint64_t) blob) / 1073741824.0 / tw : 0.0,
+                     direct_done > 0 ? ", O_DIRECT" : ", buffered");
     }
     arena_ = a;
     base_ = a->data();
@@ -6011,7 +6309,14 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
 
 void ArenaExpertSource::close() {
 #if !defined(_WIN32)
-    if (map_ != nullptr) munmap(map_, (size_t) map_bytes_);
+    if (map_ != nullptr && map_registered_) {
+        (void) cudaHostUnregister(map_);
+        (void) cudaGetLastError();
+    }
+    map_registered_ = false;
+    map_locked_ = false;
+    strata::core::set_pinned_file_bytes(0);
+    if (map_ != nullptr) munmap(map_, (size_t) map_bytes_);   // (also ends the mlock of STRATA_ARENA_MLOCK)
 #endif
     map_ = nullptr;
     map_bytes_ = 0;
@@ -6049,6 +6354,9 @@ uint64_t ArenaExpertSource::release(int64_t layer, int64_t expert) {
     return 0;
 #else
     if (map_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return 0;
+    // STRATA_ARENA_MLOCK: the whole file stays locked and registered (the point of the mode: nothing is read from the
+    // disk again, the next start finds it in the page cache); an madvise on locked pages would fail anyway
+    if (map_locked_ || map_registered_) return 0;
     const auto& lay = strata::kernels::cpu::expert_layout();
     const uint64_t off = (lay.blob_offset(layer, expert) + 4095) & ~(uint64_t) 4095;
     const uint64_t end = (lay.blob_offset(layer, expert) + lay.blob_bytes(layer)) & ~(uint64_t) 4095;
