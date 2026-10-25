@@ -290,6 +290,16 @@ int native_gu_mt_min(int gu_type) {
     // Opt-in (STRATA_IQ3S_MT1=1): it changes a lone token's IQ3_S rounding on those CPUs, so the default stays 0.1.39's.
     static const bool iq3s_one = env == nullptr && std::getenv("STRATA_IQ3S_MT1") != nullptr && cpu_avx2_ok() && std::getenv("STRATA_NO_IQ256") == nullptr &&
                                  !cpu_avx512_ok() && iq256_gather_setting() != 0 && cpu_gather_fast();
+    // x79 fork: a CPU with AVX but not AVX2 (Sandy/Ivy Bridge) where the 128-bit kernels run (iq_avx1.cpp): there ggml's
+    // one-token dot for IQ3_XXS / IQ3_S / IQ2_S / IQ4_XS gate/up rows is the slow one - iq128 runs one token two rows per
+    // pass at 1.8-2.2x ggml's AVX dot (iq_avx1_parity --bench, ggml-cpu built -mavx, gate/up of a 2560 x 640 expert:
+    // IQ3_S 0.81 -> 0.42 ms, IQ3_XXS 0.66 -> 0.30, IQ2_S 0.59 -> 0.33), and in decode most CPU experts serve one token of
+    // the window.  So those types take it for every group, as STRATA_IQ_MT_MIN=1 does: the rows round the same alone and
+    // in a group (the answer no longer depends on the drafting).  STRATA_IQ_MT_MIN set keeps its rule; STRATA_IQ128_MT1=0
+    // gives the upstream rule back.
+    static const bool avx1_one = env == nullptr && !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_IQ128") == nullptr &&
+                                 [] { const char* v = std::getenv("STRATA_IQ128_MT1"); return !(v && v[0] == '0'); }();
+    if (avx1_one && iq128_supported(gu_type)) return 1;
     return iq3s_one && gu_type == 21 ? 1 : mt_min;
 }
 
