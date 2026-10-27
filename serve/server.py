@@ -78,6 +78,7 @@ from strata_control import gpu_roles  # noqa: E402
 from serve import ready as ready_file  # noqa: E402
 from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
+from serve import tui_events  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json  # noqa: E402
@@ -1039,6 +1040,9 @@ class StrataEngine:
             print(f"[strata] engine priority: nice +{nice} (this PC has built-in Radeon graphics that usually draw the desktop; "
                   "STRATA_ENGINE_NICE=0 turns it off)", flush=True)
         end_leftover_engines(exe)                        # one an earlier run lost still holds the GPU and the memory
+        tui_events.emit("LOAD")                          # the terminal UI (serve/tui.py), when there is one
+        if log:
+            tui_events.emit("LOG " + os.path.abspath(log))
         spawned_at = time.monotonic()
         try:
             self.proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
@@ -1046,6 +1050,7 @@ class StrataEngine:
                               **pin)
         except OSError:                                  # nothing started: the narrator stops, the log handle goes back
             loading.set()
+            tui_events.emit("LOADFAIL")
             if log:
                 self.log.close()
             raise
@@ -1076,6 +1081,7 @@ class StrataEngine:
                 self.can_stop = "stop" in f[2:]
                 break
         loading.set()
+        tui_events.emit(f"READY {self.max_context}" if self.max_context > 0 else "LOADFAIL")
         if self.max_context <= 0:
             if timed_out:                               # still loading, or hung: end it, so the turn is not held for good
                 try:
@@ -1187,6 +1193,7 @@ class StrataEngine:
     def _pump(self):
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
         slot_q = self.slot_q
+        tui = tui_events.enabled()
         line = None
         for line in proc.stdout:
             # checked before batch routing: a fatal line is never a slot's own
@@ -1211,6 +1218,13 @@ class StrataEngine:
                 if sample is not None and self.proc is proc:
                     self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
                 continue
+            if tui:                                       # the terminal UI's events: tokens, prompt progress, ends
+                if line.startswith(("T ", "BT ")):
+                    tui_events.emit("T")
+                elif line.startswith(("PP ", "RESUME ")):
+                    tui_events.emit(line.strip())
+                elif line.startswith(("DONE", "BDONE ")):
+                    tui_events.emit("DONE")
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
                     slot_q[int(line.split()[1])].put(line)
@@ -1220,6 +1234,7 @@ class StrataEngine:
             lines.put(line)
         if self.proc is proc:                           # a killed engine's pump must not mark its successor dead
             self.ended = True                           # its output closed: it is gone, even before the OS says so
+            tui_events.emit("DIED")
             if line and line.startswith("ERR"):         # #997 #890: why it exited, though no request may read it
                 self.last_err = line[4:].strip()        # (a failed batch window: every request reads its slot)
         lines.put(None)
@@ -1467,6 +1482,8 @@ class StrataEngine:
 
     def _send(self, text: str):
         btrace("send>", text[:60])
+        if text.startswith(("GEN", "BGEN")) and tui_events.enabled():
+            tui_events.emit(f"REQ {text.count(',') + 1}")
         try:
             with self.wlock:
                 self.proc.stdin.write(text + "\n")
@@ -2198,6 +2215,7 @@ class StrataEngine:
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        tui_events.emit(f"REQ {len(ids)}")
         try:
             self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
             self.proc.stdin.flush()
@@ -8119,6 +8137,12 @@ def _component_exe(reference: str, cfg: dict) -> str:
 
 
 def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> int:
+    args_in = sys.argv[1:] if argv is None else list(argv)
+    if "--tui" in args_in and argv is None:           # the terminal UI runs this server as its child (serve/tui.py)
+        rest = [a for a in args_in if a != "--tui"]
+        tui_path = str(Path(__file__).resolve().with_name("tui.py"))
+        os.execv(sys.executable, [sys.executable, tui_path, *rest])
+    tui_events.init()                                  # STRATA_TUI_FD taken before any other process starts
     try:                                               # files made by a run as administrator still belong to the user
         from strata_control import private_files as _pf
         _pf.adopt_user_defaults()
