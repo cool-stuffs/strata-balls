@@ -22,28 +22,38 @@
 // All of those are asserted observable in `ple_parity.cpp` rather than trusted.
 #pragma once
 
+#include "strata/core/geometry.hpp"
+
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace strata::kernels {
 
-// ---- geometry, every value confirmed against the artifact (docs/gguf-metadata.txt) ----
-inline constexpr int NG_N_EMBD = 2560;          // n_embd
+// ---- geometry, matched to core::kCompiledGeometry ----
+inline constexpr int NG_N_EMBD = (int) strata::core::kCompiledGeometry.n_embd;   // n_embd
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+inline constexpr int PLE_HEAD_DIM = 128;        // qwen4exp.embedding_length_per_layer_input
+#else
 inline constexpr int PLE_HEAD_DIM = 160;        // qwen4exp.embedding_length_per_layer_input
+#endif
 inline constexpr int NGRAM_SIZE = 3;            // qwen4exp.ple.ngram_size
 inline constexpr int HEADS_PER_NGRAM = 8;       // qwen4exp.ple.heads_per_ngram
 inline constexpr int PLE_N_HEADS = (NGRAM_SIZE - 1) * HEADS_PER_NGRAM;   // 16
 inline constexpr int PLE_CONV_KERNEL = 4;       // qwen4exp.ple.conv_kernel
 inline constexpr int32_t PLE_EOS_TOKEN_ID = 248044;
-inline constexpr int NG_HC = 4;                 // hyper_connection.count
-inline constexpr int NG_HC_DIM = NG_HC * NG_N_EMBD;                      // 10240
+inline constexpr int NG_HC = (int) strata::core::kCompiledGeometry.hc;     // hyper_connection.count
+inline constexpr int NG_HC_DIM = NG_HC * NG_N_EMBD;                      // 10240 or 8192
 inline constexpr int NG_HIST = (PLE_CONV_KERNEL - 1) * NGRAM_SIZE;       // 9
 inline constexpr int32_t TOKEN_NULL = -1;       // LLAMA_TOKEN_NULL
 inline constexpr float NG_RMS_EPS = 1e-6f;
 
-// The table: [160, 320001536] IQ4_NL.  ne0 = 160 is the FAST axis, so one row is 160 contiguous elements =
-// 5 blocks of 32 at 18 bytes = 90 bytes.  The head-slowest flatten then makes 16 rows exactly n_embd = 2560.
+// The table: [160, 320001536] (flash_next) or [128, 160003584] (q4_lite) IQ4_NL.
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+inline constexpr uint64_t PLE_TABLE_ROWS = 160003584ull;
+#else
 inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;
+#endif
 inline constexpr int PLE_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;           // 90: an IQ4_NL row
 inline constexpr int PLE_ROW_BYTES_FP8 = PLE_HEAD_DIM;                   // 160: an F8_E4M3 row, one byte a value
 inline constexpr int PLE_ROW_BYTES_Q5_1 = (PLE_HEAD_DIM / 32) * 24;     // 120: a Q5_1 row (a Q5_K_M finetune)
@@ -92,8 +102,12 @@ struct PleConsts {
     uint64_t mult[NGRAM_SIZE];
     uint64_t vocab[PLE_N_HEADS];
     uint64_t offset[PLE_N_HEADS];
+    int32_t eos_token_id = PLE_EOS_TOKEN_ID;
 };
 PleConsts ple_artifact_consts();
+/// Read `qwen4exp.ple.{layer_multipliers,head_vocab_sizes,head_offsets}` and `tokenizer.ggml.eos_token_id` from the
+/// supplied GGUF shard paths (falling back to `ple_artifact_consts()` when absent).
+PleConsts ple_consts_from_gguf(const std::vector<std::string>& shards, std::string* err = nullptr);
 
 /// `mixed_n = (ctx[0]*m[0]) ^ (ctx[1]*m[1]) ^ ... ^ (ctx[n-1]*m[n-1])` in uint64.
 ///

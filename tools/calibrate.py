@@ -237,8 +237,17 @@ def run(cfg: dict, say=print, start_engine=None, *, progress=None, cancel_event=
     toks = [None] * len(vocab)
     for t, i in vocab.items():
         toks[i] = t
-    tok = ST.Tokenizer(toks, (tpath / "merges.txt").read_text(encoding="utf-8").split("\n"),
-                       json.loads((tpath / "token_type.json").read_text()))
+    merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
+    token_types = json.loads((tpath / "token_type.json").read_text(encoding="utf-8"))
+    tok_cfg_path = tpath / "tokenizer.json"
+    if tok_cfg_path.is_file():
+        tok_cfg = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+        tok = ST.Tokenizer(toks, merges, token_types,
+                           pre=tok_cfg.get("pre", "qwen35"),
+                           special_ids=tok_cfg.get("special_ids"),
+                           ignore_merges=tok_cfg.get("ignore_merges"))
+    else:
+        tok = ST.Tokenizer(toks, merges, token_types)
     ids_list = [chat_ids(tok, p) for p in PROMPTS]
     if progress is None and cancel_event is None:
         return measure(engine_args(cfg), ids_list, start_engine, say, host_worker_extras(), doc_prompt(tok),

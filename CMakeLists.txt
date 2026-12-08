@@ -96,6 +96,13 @@ option(STRATA_Q6K_EXPERTS "Build the Q6_K gate/up grouped expert kernels (UD-Q6_
 if(STRATA_Q6K_EXPERTS)
   add_compile_definitions(STRATA_Q6K_EXPERTS=1)
 endif()
+set(STRATA_GEOMETRY "flash_next" CACHE STRING "Compiled model geometry: flash_next (default, 2560/48L/512E) or q4_lite (Qwen4-35B-A3B: 2048/40L/256E)")
+set_property(CACHE STRATA_GEOMETRY PROPERTY STRINGS flash_next q4_lite)
+if(STRATA_GEOMETRY STREQUAL "q4_lite")
+  add_compile_definitions(STRATA_GEOMETRY_Q4_LITE=1)
+elseif(NOT STRATA_GEOMETRY STREQUAL "flash_next")
+  message(FATAL_ERROR "STRATA_GEOMETRY must be flash_next or q4_lite (got '${STRATA_GEOMETRY}')")
+endif()
 option(STRATA_ORCA_Q4KS_MMQ "Build the GGML Q5_0 MMQ instance for OrcaRouter Q4_K_S" OFF)
 # CUDA: the pointer-table MMQ behind STRATA_MMQ_DIRECT=1 (the prompt path's MMQ reads resident experts in their cache
 # slots through a Strata-side copy of llama.cpp's MMQ scheduler, src/prefill/moe_mmq_tab.cuh).  Off by default, like

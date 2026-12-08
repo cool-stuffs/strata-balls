@@ -2,6 +2,7 @@
 // from the pinned llama.cpp checkout the build already takes ggml from; src/prefill/ggml_cuda_host.cu supplies the
 // few host symbols of ggml-cuda.cu it references.
 #include "strata/prefill/moe_mmq.hpp"
+#include "strata/core/geometry.hpp"
 
 #include "common.cuh"
 #include "mmq.cuh"
@@ -103,26 +104,28 @@ __global__ void copy1_kernel(const uint8_t* __restrict__ a, int64_t na, const ui
     else if (i < na + nb + nc) c_dst[i - na - nb] = c[i - na - nb];
 }
 
-// Strata blob: gate/up codes [1280][640 B], down codes [2560][160 B], gate/up scales [1280][40] f16, down scales
-// [2560][10] f16 (the layout of prefill/kernels.cu's blob_dequant_kernel).  A GGUF Q2_0 block is {f16 d; 16 code
+// Strata blob: gate/up codes [FF2][N/4 B], down codes [N][FF/4 B], gate/up scales [FF2][N/64] f16, down scales
+// [N][FF/64] f16 (the layout of prefill/kernels.cu's blob_dequant_kernel).  A GGUF Q2_0 block is {f16 d; 16 code
 // bytes} with the same 2-bit codes in the same order, so a block is a scale and a 16-byte run of codes.
 __global__ void strata_q2_kernel(const uint8_t* __restrict__ blob, uint16_t* __restrict__ gu, uint16_t* __restrict__ dn) {
-    constexpr size_t O_D_CODES = (size_t) 1280 * 640, O_GU_SC = O_D_CODES + (size_t) 2560 * 160,
-                     O_D_SC = O_GU_SC + (size_t) 1280 * 40 * 2;
+    constexpr int64_t N = strata::core::kCompiledGeometry.n_embd, FF = strata::core::kCompiledGeometry.n_ff, FF2 = 2 * FF;
+    constexpr int64_t GU_CB = N / 4, D_CB = FF / 4, GU_SCB = N / 64, D_SCB = FF / 64;
+    constexpr size_t O_D_CODES = (size_t) FF2 * GU_CB, O_GU_SC = O_D_CODES + (size_t) N * D_CB,
+                     O_D_SC = O_GU_SC + (size_t) FF2 * GU_SCB * 2;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // one GGUF block
-    const int64_t n_gu = 1280LL * 40, n_d = 2560LL * 10;
+    const int64_t n_gu = FF2 * GU_SCB, n_d = N * D_SCB;
     const uint8_t* codes;
     const uint16_t* scale;
     uint16_t* out;
     if (i < n_gu) {
-        const int64_t row = i / 40, b = i % 40;
-        codes = blob + row * 640 + b * 16;
-        scale = (const uint16_t*) (blob + O_GU_SC) + row * 40 + b;
+        const int64_t row = i / GU_SCB, b = i % GU_SCB;
+        codes = blob + row * GU_CB + b * 16;
+        scale = (const uint16_t*) (blob + O_GU_SC) + row * GU_SCB + b;
         out = gu + i * 9;
     } else if (i < n_gu + n_d) {
-        const int64_t j = i - n_gu, row = j / 10, b = j % 10;
-        codes = blob + O_D_CODES + row * 160 + b * 16;
-        scale = (const uint16_t*) (blob + O_D_SC) + row * 10 + b;
+        const int64_t j = i - n_gu, row = j / D_SCB, b = j % D_SCB;
+        codes = blob + O_D_CODES + row * D_CB + b * 16;
+        scale = (const uint16_t*) (blob + O_D_SC) + row * D_SCB + b;
         out = dn + j * 9;
     } else {
         return;
@@ -642,8 +645,9 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gu_half_byt
 }
 
 void gather_strata_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream) {
-    strata_q2_kernel<<<blocks(1280LL * 40 + 2560LL * 10), 256, 0, (cudaStream_t) stream>>>(blob, (uint16_t*) gu_dst,
-                                                                                         (uint16_t*) d_dst);
+    constexpr int64_t N = strata::core::kCompiledGeometry.n_embd, FF = strata::core::kCompiledGeometry.n_ff, FF2 = 2 * FF;
+    strata_q2_kernel<<<blocks(FF2 * (N / 64) + N * (FF / 64)), 256, 0, (cudaStream_t) stream>>>(blob, (uint16_t*) gu_dst,
+                                                                                                (uint16_t*) d_dst);
     ck(cudaGetLastError(), "gather_strata_q2");
 }
 

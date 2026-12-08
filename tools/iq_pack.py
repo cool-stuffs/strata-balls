@@ -224,6 +224,53 @@ def is_expert(name: str) -> bool:
     return name.startswith("blk.") and name.endswith(("_exps.weight",))
 
 
+def model_n_layers(meta: dict, exps: list[str] | None = None) -> int:
+    arch = meta.get("general.architecture")
+    if isinstance(arch, str) and f"{arch}.block_count" in meta:
+        bc = int(meta[f"{arch}.block_count"])
+        mtp = int(meta.get(f"{arch}.nextn_predict_layers", 0) or 0)
+        return bc - mtp
+    if exps:
+        return 1 + max(int(n.split(".")[1]) for n in exps)
+    return 0
+
+
+def in_model_layers(name: str, n_layers: int) -> bool:
+    if not name.startswith("blk.") or n_layers <= 0:
+        return True
+    parts = name.split(".", 2)
+    return len(parts) >= 2 and parts[1].isdigit() and 0 <= int(parts[1]) < n_layers
+
+
+def split_specs(name: str, shape, hc_count: int = 4):
+    """Split fused Qwen4 GGUF tensors along ne1 into canonical Strata tensor slices."""
+    if len(shape) != 2:
+        return [(name, 0, int(shape[1]) if len(shape) > 1 else 0)]
+    ne1 = int(shape[1])
+    m = re.match(r"^(blk\.\d+\.)attn_qkv_gate\.weight$", name)
+    if m:
+        if ne1 % 3 != 0:
+            raise ValueError(f"{name}: expected ne1 divisible by 3, got {ne1}")
+        qkv_rows = (2 * ne1) // 3
+        return [(m.group(1) + "attn_qkv.weight", 0, qkv_rows),
+                (m.group(1) + "attn_gate.weight", qkv_rows, ne1)]
+    m = re.match(r"^(blk\.\d+\.)ssm_beta_alpha\.weight$", name)
+    if m:
+        if ne1 % 2 != 0:
+            raise ValueError(f"{name}: expected even ne1, got {ne1}")
+        half = ne1 // 2
+        return [(m.group(1) + "ssm_beta.weight", 0, half),
+                (m.group(1) + "ssm_alpha.weight", half, ne1)]
+    m = re.match(r"^(blk\.\d+\.)hc_(attn|ffn)_down_inject\.weight$", name)
+    if m:
+        if ne1 <= hc_count:
+            raise ValueError(f"{name}: expected ne1 > {hc_count}, got {ne1}")
+        lr = ne1 - hc_count
+        return [(m.group(1) + f"hc_{m.group(2)}_down.weight", 0, lr),
+                (m.group(1) + f"hc_{m.group(2)}_inject.weight", lr, ne1)]
+    return [(name, 0, ne1)]
+
+
 def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
     """The pack form of one tensor the engine reads from dense.bin: (kind, stored bytes, destination bytes,
     record or None), or an error string.  `record` describes a conversion for conversions.json."""
@@ -272,24 +319,38 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
     return "2", data, len(data), rec
 
 
-def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
+def index_standalone(src, out, model: Model, compat_bf16: bool = False, n_layers: int = 0) -> int:
     """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
     reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
+    meta0 = model.files[0].metadata
+    arch = meta0.get("general.architecture")
+    hc_count = 4
+    if isinstance(arch, str):
+        for k in (f"{arch}.hc_num_streams", f"{arch}.hc_count"):
+            if k in meta0:
+                hc_count = int(meta0[k])
+                break
     todo, problems = [], []
     for name, (g, t, mm, p) in model.where.items():
-        if is_expert(t.name) or t.name in NOT_IN_PACK:
+        if is_expert(t.name) or t.name in NOT_IN_PACK or not in_model_layers(t.name, n_layers):
             continue
         if len(t.shape) > 2:
             print("tensor %s has %d dimensions; the index holds two" % (t.name, len(t.shape)))
             return 1
-        # quantized: served from the GGUF unless the engine reads it from the pack (FORM), which takes
-        # --compat-bf16 to dequantize - except the native PLE key encodings
-        form = form_of(name)
-        native = t.type_name not in FLOAT and (form is None or (
-            name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
-        if t.type_name not in FLOAT and not native and not compat_bf16:
-            problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
-        todo.append((name, g, t, mm, p, native))
+        try:
+            slices = split_specs(name, t.shape, hc_count)
+        except ValueError as e:
+            problems.append(str(e))
+            continue
+        for out_name, r0, r1 in slices:
+            # quantized: served from the GGUF unless the engine reads it from the pack (FORM), which takes
+            # --compat-bf16 to dequantize - except the native PLE key encodings
+            form = form_of(out_name)
+            native = t.type_name not in FLOAT and (form is None or (
+                out_name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
+            if t.type_name not in FLOAT and not native and not compat_bf16:
+                problems.append(f"{out_name} (from {name}) is {t.type_name}, but the engine requires {form}; use --compat-bf16")
+            todo.append((out_name, r0, r1, len(slices) > 1, g, t, mm, p, native))
     # refused before anything is written: the previous pack stays as it was
     if problems:
         for m in problems[:8]:
@@ -301,14 +362,17 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     served = 0
     converted, records = [], []
     with open(out / "dense.bin.tmp", "wb") as fo:
-        for name, g, t, mm, p, native in todo:
+        for name, r0, r1, is_slice, g, t, mm, p, native in todo:
             ne0 = int(t.shape[0])
-            ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
+            ne1 = r1 - r0 if len(t.shape) > 1 else 0
             if native:
                 served += 1
-                rows.append([t.name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
+                rows.append([name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
                 continue
             raw = tensor_bytes(mm, g, t)
+            if is_slice:
+                full_ne1 = int(t.shape[1])
+                raw = raw.reshape(full_ne1, -1)[r0:r1].reshape(-1)
             try:
                 got = convert(name, t.type_name, raw, compat_bf16)
             except ValueError as e:
@@ -325,7 +389,7 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
                 records.append(rec)
                 if "--compat-bf16" in rec["method"]:          # the rounding the flag allowed
                     converted.append({"name": name, "source_type": t.type_name, "bytes": len(data)})
-            rows.append([t.name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
+            rows.append([name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
                          "0", "0", "1"] + ["0"] * 7)
             fo.write(data)
             pad = (-len(data)) % ALIGN
@@ -436,7 +500,7 @@ def expert_layout(model: Model, src: pathlib.Path):
     exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight")]
     if not exps:
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
-    n_layers = 1 + max(int(n.split(".")[1]) for n in exps)
+    n_layers = model_n_layers(model.files[0].metadata, exps)
     n_expert = int(T["blk.0.ffn_gate_inp.weight"].shape[1])   # router rows = experts kept (pruned models ship < 512)
     if any(int(T["blk.%d.ffn_gate_inp.weight" % l].shape[1]) != n_expert for l in range(n_layers)):
         return "the routers disagree on the expert count; a per-layer pruned model cannot be packed"
@@ -700,7 +764,7 @@ def main() -> int:
         (out / "native_experts.txt").unlink(missing_ok=True)
         rc = index_from_base(a, src, base, out, g, {t.name: t for t in g.tensors}, mm)
     else:
-        rc = index_standalone(src, out, model, a.compat_bf16)
+        rc = index_standalone(src, out, model, a.compat_bf16, len(layout))
     if rc:
         return rc
     if not (out / "tokenizer" / "vocab.json").exists() or not (out / "tokenizer" / "chat_template.jinja").exists():

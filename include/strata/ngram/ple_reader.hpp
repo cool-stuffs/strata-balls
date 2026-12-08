@@ -24,7 +24,11 @@
 
 namespace strata::ngram {
 
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+inline constexpr uint32_t ROW_BYTES = 72;          ///< an IQ4_NL row for PLE_HEAD_DIM = 128
+#else
 inline constexpr uint32_t ROW_BYTES = 90;          ///< an IQ4_NL row; `open` takes the table's own size
+#endif
 inline constexpr uint32_t PAGE = 4096;
 
 struct ReaderStats {

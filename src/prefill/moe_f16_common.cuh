@@ -34,6 +34,7 @@
 #include <cuda_runtime.h>
 
 #include "strata/prefill/moe_fused.hpp"
+#include "strata/core/geometry.hpp"
 
 #if defined(__HIPCC__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
                            defined(__gfx1150__) || defined(__gfx1151__))
@@ -44,11 +45,13 @@
 
 namespace strata::prefill::fused::f16 {
 
+constexpr int N = (int) strata::core::kCompiledGeometry.n_embd;
+constexpr int FF = (int) strata::core::kCompiledGeometry.n_ff;
 constexpr int AB = 80;           // activation / H bytes per 64 values: 64 codes, {d0, d1}, {sum0, sum1}
 constexpr int THREADS = 256;
 constexpr int ROWS = 128;        // weight rows per work item
-constexpr int GU_NFB = 640 / 64, D_NFB = 2560 / ROWS;   // work items per tile: 64 features, 128 output rows
-constexpr int GU_ACT_LD = 2560 / 64 * AB, H_LD = 640 / 64 * AB;   // bytes per activation / H row
+constexpr int GU_NFB = FF / 64, D_NFB = N / ROWS;   // work items per tile: 64 features, 128 output rows
+constexpr int GU_ACT_LD = N / 64 * AB, H_LD = FF / 64 * AB;   // bytes per activation / H row
 
 /// STRATA_PF_F16=1 (on top of STRATA_PF_FUSED=1): the covered formats take the F16 kernels on gfx11.
 inline bool requested() {
@@ -241,7 +244,7 @@ __device__ __forceinline__ void down_epilogue(const v8f (&acc)[BN / 16], uint8_t
 #pragma unroll
         for (int q = 0; q < 8; ++q) {
             const int flat = q * 32 + lane, t = j * 16 + (flat >> 4);
-            if (t < nrows) dm[(size_t) (row0 + t) * 2560 + r0 + (flat & 15)] = tile[flat];
+            if (t < nrows) dm[(size_t) (row0 + t) * N + r0 + (flat & 15)] = tile[flat];
         }
         __builtin_amdgcn_wave_barrier();
     }

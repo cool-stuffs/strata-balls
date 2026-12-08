@@ -26,12 +26,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import jinja2
+import jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 LOGGER = logging.getLogger(__name__)
 
 
 # ------------------------------------------------------------------------------------------------ template
+class GenerationExtension(jinja2.ext.Extension):
+    """No-op Jinja2 extension for transformers' {% generation %}...{% endgeneration %} tags."""
+    tags = {"generation"}
+
+    def parse(self, parser):
+        next(parser.stream)
+        return parser.parse_statements(("name:endgeneration",), drop_needle=True)
+
+
 class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
     """The template refused the request's messages (e.g. "No user query found in messages."): a ValueError, so the
     client gets a 400 with the template's message instead of a dropped connection (#365)."""
@@ -47,10 +57,14 @@ class ChatTemplate:
         def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
             return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+        env = ImmutableSandboxedEnvironment(
+            trim_blocks=True, lstrip_blocks=True,
+            extensions=["jinja2.ext.loopcontrols", GenerationExtension],
+        )
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
+        use_template_effort(self.source)
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
 
@@ -136,18 +150,44 @@ EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false":
 
 
 # DeepSeek-V4.1's template takes low, medium, high (its default) and max, or a whole number 1..100 (the "Reasoning
-# Effort: N" line of its prompt).  use_family("deepseek41") switches the table; the other families keep the one above.
+# Effort: N" line of its prompt).  use_family("deepseek41") switches the table; Qwen4 templates using
+# off/low/high/xhigh (without medium) map medium -> high via use_template_effort().
 EFFORT_DEEPSEEK = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
                    "low": "low", "medium": "medium", "high": "high", "xhigh": "max", "max": "max", "maximum": "max"}
+EFFORT_QWEN4 = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
+                "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 _EFFORT_QWEN = dict(EFFORT)
+_TEMPLATE_EFFORT: dict | None = None
 _NUMERIC_EFFORT = False
+
+
+def use_template_effort(source: str) -> None:
+    """Detect Qwen4's off/low/high/xhigh reasoning_effort vocabulary from chat_template.jinja."""
+    global _TEMPLATE_EFFORT
+    has_off = bool(re.search(r"""['"]off['"]""", source))
+    has_low = bool(re.search(r"""['"]low['"]""", source))
+    has_high = bool(re.search(r"""['"]high['"]""", source))
+    has_xhigh = bool(re.search(r"""['"]xhigh['"]""", source))
+    has_medium = bool(re.search(r"""['"]medium['"]""", source))
+    if has_off and has_low and has_high and has_xhigh and not has_medium:
+        _TEMPLATE_EFFORT = dict(EFFORT_QWEN4)
+        if not _NUMERIC_EFFORT:
+            EFFORT.clear()
+            EFFORT.update(_TEMPLATE_EFFORT)
+    else:
+        _TEMPLATE_EFFORT = None
 
 
 def use_family(family: str | None) -> None:
     """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER)."""
     global _NUMERIC_EFFORT
     EFFORT.clear()
-    EFFORT.update(EFFORT_DEEPSEEK if family == "deepseek41" else _EFFORT_QWEN)
+    if family == "deepseek41":
+        EFFORT.update(EFFORT_DEEPSEEK)
+    elif _TEMPLATE_EFFORT is not None:
+        EFFORT.update(_TEMPLATE_EFFORT)
+    else:
+        EFFORT.update(_EFFORT_QWEN)
     _NUMERIC_EFFORT = family == "deepseek41"
 
 
@@ -175,7 +215,7 @@ def budget_effort(tokens) -> dict:
         n = int(tokens)
     except (TypeError, ValueError):
         return {}
-    return {"reasoning_effort": "low" if n < 2048 else "medium" if n < 8192 else EFFORT["high"]}
+    return {"reasoning_effort": "low" if n < 2048 else EFFORT["medium"] if n < 8192 else EFFORT["high"]}
 
 
 def _has_image(content) -> bool:

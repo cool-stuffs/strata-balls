@@ -58,6 +58,59 @@ PleConsts ple_artifact_consts() {
         c.vocab[i] = vocab[i];
         c.offset[i] = offset[i];
     }
+    c.eos_token_id = PLE_EOS_TOKEN_ID;
+    return c;
+}
+
+PleConsts ple_consts_from_gguf(const std::vector<std::string>& shards, std::string* err) {
+    PleConsts c = ple_artifact_consts();
+    bool got_mult = false, got_vocab = false, got_offset = false, got_eos = false;
+    for (const auto& path : shards) {
+        if (path.empty()) continue;
+        try {
+            GgufFile gf(path);
+            if (!got_mult) {
+                if (const MetaValue* v = gf.get("qwen4exp.ple.layer_multipliers")) {
+                    if (v->type == MetaType::ARRAY && v->items.size() == NGRAM_SIZE) {
+                        for (int i = 0; i < NGRAM_SIZE; ++i) c.mult[i] = v->items[(size_t) i].u;
+                        got_mult = true;
+                    }
+                }
+            }
+            if (!got_vocab) {
+                if (const MetaValue* v = gf.get("qwen4exp.ple.head_vocab_sizes")) {
+                    if (v->type == MetaType::ARRAY && v->items.size() == PLE_N_HEADS) {
+                        for (int i = 0; i < PLE_N_HEADS; ++i) c.vocab[i] = v->items[(size_t) i].u;
+                        got_vocab = true;
+                    }
+                }
+            }
+            if (!got_offset) {
+                if (const MetaValue* v = gf.get("qwen4exp.ple.head_offsets")) {
+                    if (v->type == MetaType::ARRAY && v->items.size() == PLE_N_HEADS) {
+                        for (int i = 0; i < PLE_N_HEADS; ++i) c.offset[i] = v->items[(size_t) i].u;
+                        got_offset = true;
+                    }
+                }
+            }
+            if (!got_eos) {
+                if (const MetaValue* v = gf.get("tokenizer.ggml.eos_token_id")) {
+                    if (v->is_num()) {
+                        c.eos_token_id = (int32_t) v->u;
+                        got_eos = true;
+                    }
+                }
+            }
+            if (got_mult && got_vocab && got_offset && got_eos) break;
+        } catch (const std::exception& e) {
+            if (err && err->empty()) *err = e.what();
+        }
+    }
+    if ((!got_mult || !got_vocab || !got_offset) && err && err->empty()) {
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+        *err = "missing qwen4exp.ple.* hash metadata in GGUF shards";
+#endif
+    }
     return c;
 }
 
@@ -72,6 +125,7 @@ uint64_t ngram_mixed(const int64_t* ctx, const uint64_t* mult, int n) {
 
 void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const PleConsts& c, uint32_t* out) {
     const int n_prev = NGRAM_SIZE - 1;
+    const int32_t eos_id = c.eos_token_id >= 0 ? c.eos_token_id : PLE_EOS_TOKEN_ID;
     for (int i = 0; i < n_tokens; ++i) {
         int64_t ctx[NGRAM_SIZE];
         ctx[0] = tokens[i];
@@ -84,8 +138,8 @@ void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const 
             // The cut is evaluated BEFORE the value is stored, so the position whose predecessor was EOS is
             // itself EOS.  Storing first and then cutting would leave position s holding the real token while
             // position s+1 became EOS - one token of history too much.
-            cut = cut || t < 0 || t == PLE_EOS_TOKEN_ID;
-            ctx[s] = cut ? PLE_EOS_TOKEN_ID : t;
+            cut = cut || t < 0 || t == eos_id;
+            ctx[s] = cut ? eos_id : t;
         }
         for (int n = 2; n <= NGRAM_SIZE; ++n) {
             const uint64_t mixed = ngram_mixed(ctx, c.mult, n);

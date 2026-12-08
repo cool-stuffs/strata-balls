@@ -87,6 +87,8 @@
 // The RAW tail is fp32 for the same reason and because it is only `idx_block - 1` rows.
 #pragma once
 
+#include "strata/core/geometry.hpp"
+
 #include <cstdint>
 
 namespace strata::kernels {

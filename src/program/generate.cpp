@@ -2301,7 +2301,7 @@ static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
     if (n < 4096) return -1.0;
     constexpr size_t kTok = 4;   // 64 rows a batch
     std::vector<uint32_t> rows(kTok * 16);
-    std::vector<float> out(kTok * 2560);
+    std::vector<float> out(kTok * (size_t) strata::core::kCompiledGeometry.n_embd);
     uint64_t x = 0x9E3779B97F4A7C15ull ^ n;
     const auto t0 = std::chrono::steady_clock::now();
     uint64_t done = 0;
@@ -4271,7 +4271,15 @@ int main(int argc, char** argv) {
             return 1;
         }
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.consts = strata::kernels::ple_artifact_consts();
+        {
+            std::vector<std::string> ple_meta_shards = o.native_shards;
+            if (!o.ple_gguf.empty()) ple_meta_shards.push_back(o.ple_gguf);
+            std::string ple_err;
+            ss.ple.consts = strata::kernels::ple_consts_from_gguf(ple_meta_shards, &ple_err);
+            if (!ple_err.empty()) {
+                std::fprintf(stderr, "strata generate: PLE consts warning: %s\n", ple_err.c_str());
+            }
+        }
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
