@@ -9,7 +9,7 @@ bench/micro/*.bin
 bench/micro/*.dll
 bench/micro/*.txt
 *.log
-build*/
+/build*/
 pack/
 logs/
 __pycache__/
@@ -34,8 +34,10 @@ td.log
 /mtp/
 /run-*.bat
 /run-*.sh
-/strata-*.json
+/strata-*.json*
 /strata-*.log
+/drunkqwen.json
+/strata-x79/
 /build-strata.bat
 /build-strata-cuda12.bat
 /build-cuda12/
@@ -65,6 +67,22 @@ build-vision-cuda12.bat
 
 # local Windows HIP packaging output
 dist-hip/
+
+# local archives, backups and environment files
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.bak
+*.orig
+*.rej
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
+*.swp
+*~
 
 # Terminal / Desktop split: local venvs, build output and archives never enter git
 .terminal-venv/
