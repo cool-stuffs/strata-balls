@@ -2,7 +2,7 @@
 // Ported into Strata (third_party/project-maya/NOTICE.md, LICENSE); changes are in the git history of this file.
 // include/strata/kernels/sampler.hpp - the sampler chain, host-callable (P2.S2).
 //
-//     penalties -> top_k -> top_p -> min_p -> temperature -> pick
+//     penalties -> top_n_sigma -> top_k -> top_p -> min_p -> temperature -> pick
 //
 // llama.cpp's default chain (issue #53): ONE penalties stage, first, and temperature AFTER the truncation filters;
 // top_p cuts before min_p.  `src/kernels/cuda/sampler.cu` has the details and `sampler_parity` pins them.
@@ -35,6 +35,7 @@ struct SamplerParams {
     // fed so far, oldest first - its prompt, then each token it wrote.  Glm5Model::pick_tokens hands each pick the last
     // penalty_last_n of them (a verify window's row t: these, then the window's drafts 1..t).  nullptr = none
     const std::vector<int32_t>* host_history = nullptr;
+    float top_n_sigma = -1.0f;   // <= 0 disables; keep logits >= max - N * population standard deviation
 };
 
 // logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.

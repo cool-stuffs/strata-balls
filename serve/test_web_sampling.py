@@ -62,6 +62,14 @@ class WebSampling(unittest.TestCase):
         body, _ = self.sampling(temperature=0.6, top_p=0.9)
         self.assertEqual(body["temperature"], 0.6)
 
+    def test_sigma_alone_does_not_override_model_card_fields(self):
+        for value in ("0", "1.75"):
+            body, shared = self.sampling(top_n_sigma=value)
+            self.assertEqual(body, {"top_n_sigma": float(value)})
+            self.assertEqual(shared["top_n_sigma"], float(value))
+        self.assertEqual(self.sampling(top_n_sigma="")[0], {})
+        self.assertEqual(self.sampling(top_n_sigma="1", temperature=0)[0], {"temperature": 0})
+
     def test_zero_is_greedy(self):
         body, shared = self.sampling(temperature=0)
         self.assertEqual(body, {"temperature": 0})

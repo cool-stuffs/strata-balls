@@ -1413,6 +1413,9 @@ class StrataEngine:
         if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
             # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
             keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
+        ns = sampling.get("top_n_sigma")
+        if runconfig.finite_float32(ns):  # an explicit 0 or negative value turns off an engine default
+            keys += f" top_n_sigma={float(ns)!r}"
         mp = sampling.get("min_p")
         if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
             keys += f" min_p={float(mp)!r}"
@@ -6961,7 +6964,7 @@ def make_handler(svc: Service):
             defaults = {**model_card_sampling(svc.model_arch, True), **svc.sampling_defaults, **svc.shared}
             names = {"repetition_penalty": "repeat_penalty", "penalty_last_n": "repeat_last_n"}
             params = {names.get(k, k): v for k, v in defaults.items()
-                      if k in ("temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty",
+                      if k in ("temperature", "top_p", "top_k", "min_p", "top_n_sigma", "seed", "repetition_penalty",
                                "presence_penalty", "frequency_penalty", "penalty_last_n")}
             params["n_predict"] = svc.shared.get("max_tokens", -1)
             props = {"default_generation_settings": {"n_ctx": svc.reported_ctx(), "params": params},
@@ -7764,8 +7767,8 @@ def origins_of(value, key: str, wildcard: bool) -> list[str]:
     return out
 
 
-SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "top_p", "top_k", "seed", "max_tokens",
-               "experimental_speed_projection")
+SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "top_p", "top_k", "top_n_sigma",
+               "seed", "max_tokens", "experimental_speed_projection")
 
 
 def clean_shared_defaults(d) -> dict:
@@ -7792,6 +7795,10 @@ def clean_shared_defaults(d) -> dict:
             if not number or value != int(value) or not 1 <= value <= 64:
                 raise ValueError("top_k: an integer 1..64")
             value = int(value)
+        elif key == "top_n_sigma":
+            if not runconfig.finite_float32(value):
+                raise ValueError("top_n_sigma: expected a finite number")
+            value = float(value)
         elif key in ("seed", "max_tokens"):
             if not number or value != int(value) or value <= 0:
                 raise ValueError(f"{key}: a positive integer")
@@ -7913,7 +7920,7 @@ def apply_saved_tuning(cfg: dict, *, say=None) -> dict:
 
 def sampling_defaults_from_config(cfg: dict) -> dict:
     """The run config's optional `sampling` block: defaults for the sampling fields a request leaves out, so
-    a plain client gets configured sampling instead of greedy.  Supported: temperature, top_p, top_k, min_p,
+    a plain client gets configured sampling instead of greedy.  Supported: temperature, top_p, top_k, min_p, top_n_sigma,
     presence_penalty, repetition_penalty (also written repeat_penalty), frequency_penalty, penalty_last_n (also
     repeat_last_n), seed.  The request's own fields
     always win - an explicit temperature=0 still means greedy, a field set to null falls back to the default.
@@ -7938,6 +7945,10 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
         elif key == "top_p":
             if not number or not 0 < value <= 1:
                 raise SystemExit(f"[strata] config sampling.top_p={value!r}: expected 0 < top_p <= 1")
+            out[key] = float(value)
+        elif key == "top_n_sigma":
+            if not runconfig.finite_float32(value):
+                raise SystemExit(f"[strata] config sampling.top_n_sigma={value!r}: expected a finite number")
             out[key] = float(value)
         elif key == "min_p":
             if not number or not 0 <= value <= 1:
@@ -8029,7 +8040,7 @@ def check_request_sampling(req) -> None:
     """A request's sampling field of the wrong JSON type ("temperature": "0.7", "top_k": 40.0, "seed": true) is a 400
     that names the field, as the same value is through POST /settings or the run config.  Unchecked, the value
     replaced the configured default in run()'s merge and sampling_keys dropped it, so the reply was greedy.  Only
-    types are checked: a number (int or float, never bool) for temperature, top_p, min_p and the three penalties; an
+    types are checked: a number (int or float, never bool) for temperature, top_p, min_p, top_n_sigma and penalties; an
     integer (never bool or float) for top_k, penalty_last_n and seed.  Ranges behave as before (a temperature <= 0 is
     greedy, top_k 0 or above 64 is clamped, a seed <= 0 is unset), and an absent or null field is not checked."""
     if isinstance(req, dict):      # #1819: llama.cpp's names; the OpenAI-style field wins when both are sent
@@ -8038,9 +8049,9 @@ def check_request_sampling(req) -> None:
         rl = req.get("repeat_last_n")
         if req.get("penalty_last_n") is None and isinstance(rl, int) and not isinstance(rl, bool) and rl > 0:
             req["penalty_last_n"] = rl      # 0 and -1 (off / the whole context) keep the engine's default window
-    for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
-                         ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
-                         ("penalty_last_n", True), ("seed", True)):
+    for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("top_n_sigma", False),
+                         ("presence_penalty", False), ("frequency_penalty", False), ("repetition_penalty", False),
+                         ("top_k", True), ("penalty_last_n", True), ("seed", True)):
         value = (req or {}).get(key)
         if value is None:
             continue
@@ -8059,6 +8070,8 @@ def check_request_sampling(req) -> None:
             req[key] = value = num
         if isinstance(value, bool) or not isinstance(value, int if integer else (int, float)):
             raise ValueError(f"{key}: {'an integer' if integer else 'a number'}")
+        if key == "top_n_sigma" and not runconfig.finite_float32(value):
+            raise ValueError("top_n_sigma: expected a finite number")
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none

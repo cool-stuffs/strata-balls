@@ -170,7 +170,7 @@ double host_gumbel_exp(uint64_t seed, uint64_t counter, uint32_t token) {
 }
 
 // The full SAMPLED chain, host side - the kernel's `sampler_kernel` in serial form, in llama.cpp's order:
-// penalties on the raw logits during the top_k selection (ties to the lowest index), top_p's cut in double over
+// penalties, top_n_sigma over the full adjusted row, top_k (ties to the lowest index), top_p's cut in double over
 // the top_k list, the min_p prefix cut on its survivors, the temperature, and one Philox draw at
 // (seed, counter + row).  One penalties stage (issue #53: this reference used to repeat the kernel's second one).
 int sampled_reference(const std::vector<float>& l, const std::vector<int>& hist,
@@ -183,6 +183,26 @@ int sampled_reference(const std::vector<float>& l, const std::vector<int>& hist,
     };
     auto count = [&](int v) { int c = 0; for (int h : hist) if (h == v) ++c; return c; };
     const int nv = (int) l.size();
+    // Independent scalar reference: compute sigma from the entire adjusted row, before top_k.
+    std::vector<float> adjusted((size_t) nv);
+    float mx = -INFINITY;
+    double mean_sum = 0.0;
+    int valid = 0;
+    for (int v = 0; v < nv; ++v) {
+        adjusted[(size_t) v] = penal(l[(size_t) v], count(v));
+        const float x = adjusted[(size_t) v];
+        if (x != -INFINITY) { mx = std::max(mx, x); mean_sum += x; ++valid; }
+    }
+    if (p.top_n_sigma > 0.0f && valid > 1) {
+        const double mean = mean_sum / valid;
+        double variance = 0.0;
+        for (float x : adjusted) if (x != -INFINITY) {
+            const double d = (double) x - mean;
+            variance += d * d;
+        }
+        const float cutoff = mx - p.top_n_sigma * (float) std::sqrt(variance / valid);
+        for (float& x : adjusted) if (x < cutoff) x = -INFINITY;
+    }
     const int KMAX = 64;                       // 1..64 as given; 0 (off) and wider keep the widest list, 64
     const int k = std::min(nv, (p.top_k > 0 && p.top_k < KMAX) ? p.top_k : KMAX);
     std::vector<int> sel_ids;
@@ -192,7 +212,7 @@ int sampled_reference(const std::vector<float>& l, const std::vector<int>& hist,
         int best = -1; float bv = 0;
         for (int v = 0; v < nv; ++v) {
             if (taken[(size_t) v]) continue;
-            const float s = penal(l[(size_t) v], count(v));
+            const float s = adjusted[(size_t) v];
             if (best < 0 || s > bv) { best = v; bv = s; }
         }
         taken[(size_t) best] = 1;
@@ -461,6 +481,8 @@ void bench_sampled() {
     cudaStreamDestroy(s);
 }
 
+#include "top_n_sigma_parity.inc"
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -481,7 +503,7 @@ int main(int argc, char** argv) {
         bench_sampled();
         return 0;
     }
-    int bad = 0;
+    int bad = top_n_sigma_parity();
     const int NV = 512, NT = 4;
 
     // Request bias affects every target row, including greedy; omission leaves logits and the default pick intact.
@@ -502,8 +524,9 @@ int main(int argc, char** argv) {
         check(cudaMemcpy(db, bias.data(), NV * sizeof(float), cudaMemcpyHostToDevice), "bias upload");
         std::vector<int> hist(NT * 4, 7);
         DeviceRows raw(l, NT, hist, 4), expected(adjusted, NT, hist, 4);
-        for (bool greedy : {true, false}) for (bool penalty : {false, true}) {
+        for (float sigma : {-1.0f, 1.0f}) for (bool greedy : {true, false}) for (bool penalty : {false, true}) {
             strata::kernels::SamplerParams p;
+            p.top_n_sigma = sigma;
             p.greedy = greedy; p.temperature = greedy ? 0 : 0.8f; p.seed = 71; p.top_k = 16;
             if (penalty) { p.penalty_last_n = 4; p.penalty_freq = 3; p.penalty_repeat = 1.1f; }
             const auto want = expected.sample(p, nullptr);

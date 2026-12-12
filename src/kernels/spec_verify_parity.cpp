@@ -73,6 +73,20 @@ PList chain_list(const std::vector<float>& l, const std::vector<int>& hist, cons
             if (hist[(size_t) i] >= 0 && hist[(size_t) i] < nv) ++cnt[(size_t) hist[(size_t) i]];
         for (int v = 0; v < nv; ++v) s[(size_t) v] = penal(s[(size_t) v], cnt[(size_t) v]);
     }
+    // llama.cpp order: compute N-sigma from the full adjusted row before top_k.
+    if (p.top_n_sigma > 0.0f) {
+        float mx = -INFINITY;
+        double sum = 0.0;
+        int count = 0;
+        for (float x : s) if (x != -INFINITY) { mx = std::max(mx, x); sum += x; ++count; }
+        if (count > 1) {
+            const double mean = sum / count;
+            double squares = 0.0;
+            for (float x : s) if (x != -INFINITY) { const double d = (double) x - mean; squares += d * d; }
+            const float cutoff = mx - p.top_n_sigma * (float) std::sqrt(squares / count);
+            for (float& x : s) if (x < cutoff) x = -INFINITY;
+        }
+    }
     const int k = std::min(nv, (p.top_k > 0 && p.top_k < 64) ? p.top_k : 64);
     std::vector<int> idx((size_t) nv);
     for (int i = 0; i < nv; ++i) idx[(size_t) i] = i;
@@ -145,6 +159,8 @@ int main(int argc, char** argv) {
                 const float mp[] = {0.0f, 0.05f, 0.1f};
                 const float tt[] = {0.3f, 0.7f, 1.0f, 1.5f};
                 p.top_k = tk[g() % 5];
+                const float ns[] = {-1.0f, 0.0f, 0.35f, 1.0f, 2.0f};
+                p.top_n_sigma = ns[g() % 5];
                 p.top_p = tp[g() % 3];
                 p.min_p = mp[g() % 3];
                 p.temperature = tt[g() % 4];
@@ -185,7 +201,7 @@ int main(int argc, char** argv) {
                         std::vector<float> lq = logits[(size_t) t];
                         for (float& x : lq) x += 0.7f * nd(g) / 2.5f;
                         SamplerParams q;
-                        q.top_k = tk[g() % 5]; q.top_p = tp[g() % 3]; q.min_p = 0.0f; q.temperature = tt[g() % 4];
+                        q.top_k = tk[g() % 5]; q.top_n_sigma = ns[g() % 5]; q.top_p = tp[g() % 3]; q.min_p = 0.0f; q.temperature = tt[g() % 4];
                         Q[(size_t) t] = chain_list(lq, {}, q);
                         int32_t* row = qbuf.data() + (size_t) t * strata::core::kSpecQStride;
                         float* prow = (float*) (row + strata::core::kSpecQEntries);
@@ -232,8 +248,8 @@ int main(int argc, char** argv) {
                     ++rows;
                     if (out[t] != want) {
                         if (++bad <= 10)
-                            std::printf("MISMATCH nv %d T %d row %d: kernel %d host %d (draft %d, n_q %d, top_k %d top_p %.2f min_p %.2f temp %.1f%s)\n",
-                                        nv, T, t, out[t], want, t < T - 1 ? dtok[(size_t) t] : -1, n_q, p.top_k, p.top_p, p.min_p,
+                            std::printf("MISMATCH nv %d T %d row %d: kernel %d host %d (draft %d, n_q %d, top_n_sigma %.2f top_k %d top_p %.2f min_p %.2f temp %.1f%s)\n",
+                                        nv, T, t, out[t], want, t < T - 1 ? dtok[(size_t) t] : -1, n_q, p.top_n_sigma, p.top_k, p.top_p, p.min_p,
                                         p.temperature, pen ? " penalties" : "");
                     }
                 }

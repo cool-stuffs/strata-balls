@@ -10,7 +10,7 @@
  * Each issue is { level, code, key, line, params, message }: `code` and `params` are what the screen translates (src/lib/run-config-issues.ts),
  * `message` is the same sentence in English for logs and the Details of a refused start.
  */
-import { NATIVE_FIELDS } from './native-settings.mjs';
+import { NATIVE_FIELDS, SIGMA_RANGE } from './native-settings.mjs';
 
 /** Every top-level key a run config may carry: what setup writes, what serve/server.py reads, the app's own fields. */
 export const KNOWN_KEYS = new Set([
@@ -28,7 +28,7 @@ export const KNOWN_KEYS = new Set([
 const BOOLS = new Set(['open_browser', 'prevent_sleep', 'elastic', 'env_to_user', 'gpus_asked', 'batch_telemetry', 'tool_call_recovery', 'reasoning_loop_recovery']);
 const NUMBERS = { port: [1, 65535], max_queue: [0, 1e6], queue_timeout: [0, 1e6], threads: [1, 4096], elastic_idle_s: [0, 1e7], min_free_vram_mib: [0, 1e7] };
 const REASONING = ['none', 'low', 'medium', 'high'];
-const SAMPLING = { temperature: [0, 10], top_p: [0, 1], top_k: [1, 64], min_p: [0, 1], presence_penalty: [-10, 10], repetition_penalty: [0, 10], repeat_penalty: [0, 10], frequency_penalty: [-10, 10], penalty_last_n: [0, 1048576], repeat_last_n: [0, 1048576], seed: [0, 4294967295] };
+const SAMPLING = { temperature: [0, 10], top_p: [0, 1], top_k: [1, 64], min_p: [0, 1], top_n_sigma: SIGMA_RANGE, presence_penalty: [-10, 10], repetition_penalty: [0, 10], repeat_penalty: [0, 10], frequency_penalty: [-10, 10], penalty_last_n: [0, 1048576], repeat_last_n: [0, 1048576], seed: [0, 4294967295] };
 const WHOLE = new Set(['top_k', 'penalty_last_n', 'repeat_last_n', 'seed']);
 
 function distance(a, b) {

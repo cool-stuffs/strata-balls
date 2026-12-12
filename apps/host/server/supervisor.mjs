@@ -165,6 +165,8 @@ export function buildArgs({ modelPath, config, hardware, port = state.port }) {
     '--top-k', String(params.get('sample.topK') ?? 40),
     '--repeat-penalty', String(params.get('sample.repeat') ?? 1.05),
   );
+  const sigma = Number(params.get('sample.topNSigma') ?? -1);
+  if (sigma > 0) args.push('--top-n-sigma', String(sigma));
   const seed = Number(params.get('sample.seed') ?? -1);
   if (seed >= 0) args.push('--seed', String(seed));
 

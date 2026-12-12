@@ -22,6 +22,7 @@
 #include "ds4_os.hpp"
 #include "ds4_packinfo.hpp"
 #include "ds4_slotmeta.hpp"
+#include "strata/kernels/top_n_sigma.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -88,6 +89,7 @@ void usage() {
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark on|off|none|auto] [--dspark-block N] [--dspark-conf F] [--experts N|auto]\n"
                  "           [--vision on|off] [--mmap-experts on|off|auto]\n"
+                 "           [--temperature F] [--seed N] [--top-n-sigma F (alias --top-nsigma, <= 0 off)]\n"
                  "           (--ids I,J,... [--images FILE] [--n N] [--dump-logits FILE] | --serve\n"
                  "           | --encode-image FILE.rgb --size WxH --dump-image OUT\n"
                  "           | --pack-info)\n");
@@ -165,14 +167,14 @@ float dspark_cum_default() {
 // confidence holds (at most `room` - 1 of them), verified together; else a plain step.  `out` gets the tokens that follow
 // tok (the accepted drafts, then the trunk's next), the last of them the next round's tok.
 bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, float temperature, float top_p, int top_k,
-           float min_p, unsigned long long seed, unsigned long long& counter, std::vector<int>& out, int& offered,
-           int& accepted, std::string& err, float cum_min = -1.0f) {
+           float min_p, float top_n_sigma, unsigned long long seed, unsigned long long& counter, std::vector<int>& out,
+           int& offered, int& accepted, std::string& err, float cum_min = -1.0f) {
     out.clear();
     offered = accepted = 0;
     if (spec && room > 1 && m.draft_block() > 0) {
         std::vector<int> drafts;
         std::vector<float> conf;
-        if (!m.draft(tok, drafts, conf, err, temperature, top_p, top_k, min_p, seed, counter)) return false;
+        if (!m.draft(tok, drafts, conf, err, temperature, top_p, top_k, min_p, seed, counter, top_n_sigma)) return false;
         g_round_conf = conf;
         g_round_nd = (int) drafts.size();
         int keep = 0;
@@ -184,7 +186,7 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
         if (keep > 0) {
             drafts.resize((size_t) keep);
             int acc = 0, next = -1;
-            if (!m.verify(tok, drafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err)) return false;
+            if (!m.verify(tok, drafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err, top_n_sigma)) return false;
             if (g_round_log != nullptr) {   // DS4_ROUND_LOG: tag, drafts offered, accepted, the confidences
                 std::fprintf(g_round_log, "%s\t%d\t%d", g_round_tag.c_str(), keep, acc);
                 for (int i = 0; i < keep; ++i) std::fprintf(g_round_log, "\t%.4f", g_round_conf[(size_t) i]);
@@ -199,13 +201,13 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
         }
     }
     if (!m.step(tok, true, err)) return false;
-    out.push_back(m.sample(temperature, top_p, top_k, min_p, seed, counter++));
+    out.push_back(m.sample(temperature, top_p, top_k, min_p, seed, counter++, top_n_sigma));
     return true;
 }
 
 struct Req {
     long long max_new = 0;
-    float temperature = 0.0f, top_p = 1.0f, min_p = 0.0f;
+    float temperature = 0.0f, top_p = 1.0f, min_p = 0.0f, top_n_sigma = -1.0f;
     int top_k = 64;
     unsigned long long seed = 0;
     int spec = -1;          // spec=0|1: this request drafts or not (-1: as the engine was started)
@@ -306,6 +308,7 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "top_p") r.top_p = std::strtof(v.c_str(), nullptr);
         else if (k == "top_k") r.top_k = std::atoi(v.c_str());
         else if (k == "min_p") r.min_p = std::strtof(v.c_str(), nullptr);
+        else if (k == "top_n_sigma") r.top_n_sigma = std::strtof(v.c_str(), nullptr);
         else if (k == "seed") r.seed = std::strtoull(v.c_str(), nullptr, 10);
         else if (k == "spec") r.spec = std::atoi(v.c_str()) != 0;
         else if (k == "dspark_conf") r.conf = std::strtof(v.c_str(), nullptr);
@@ -315,7 +318,8 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
     return !r.ids.empty() && (!geni || !r.file.empty());
 }
 
-int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float conf_min, const std::string& pack) {
+int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float conf_min, const std::string& pack,
+          float top_n_sigma) {
     std::vector<int> eos = parse_ids(eos_list);
     for (const std::string& l : m.info_lines()) std::printf("%s\n", l.c_str());
     std::printf("READY %lld stop\n", (long long) m.max_context());
@@ -653,6 +657,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
         in.stop.store(false);
         Req r;
+        r.top_n_sigma = top_n_sigma;
         if (!parse_gen(line, r, geni)) {
             std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
             std::fflush(stdout);
@@ -839,7 +844,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         const long long limit = r.max_new > 0 ? r.max_new : m.max_context() - (long long) r.ids.size();
         long long d_off = 0, d_acc = 0;
         bool cool = false;
-        int tok = m.sample(r.temperature, r.top_p, r.top_k, r.min_p, r.seed, counter++);
+        int tok = m.sample(r.temperature, r.top_p, r.top_k, r.min_p, r.seed, counter++, r.top_n_sigma);
         std::vector<int> got;
         // STAT for the Monitor every 8 tokens and at the end, over this answer so far: the GLM engine's keys (speed, the
         // VRAM hit, promotions a token) and DeepSeek's own - experts a token on the CPU lane, MB a token the storage
@@ -896,8 +901,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 // (a request's spec / dspark_conf keys over the engine's: the speed calibration measures both ways)
                 const bool try_spec = (r.spec < 0 ? spec : r.spec != 0) && !cool;
                 if (!round(m, tok, room, try_spec, r.conf >= 0 ? r.conf : conf_min, r.temperature, r.top_p, r.top_k,
-                           r.min_p, r.seed, counter, got,
-                           off, acc, err, r.cum)) {
+                           r.min_p, r.top_n_sigma, r.seed, counter, got, off, acc, err, r.cum)) {
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
                     finish = "cancel";
                     break;
@@ -1159,7 +1163,7 @@ int spec_eval(strata::ds4::Model& m, const std::string& ids_path, int n, int win
         bool stop = false;
         while (emitted < n && !stop) {
             int off = 0, acc = 0;
-            if (!round(m, tok, n - emitted, spec, conf_min, 0.0f, 1.0f, 1, 0.0f, 1, counter, got, off, acc, err)) {
+            if (!round(m, tok, n - emitted, spec, conf_min, 0.0f, 1.0f, 1, 0.0f, -1.0f, 1, counter, got, off, acc, err)) {
                 std::fprintf(stderr, "strata-dsv41: %s\n", err.c_str());
                 return 1;
             }
@@ -1191,6 +1195,7 @@ int main(int argc, char** argv) {
     int n = 0, window = 0;   // (0: the model's feed unit - a whole prompt on the chunked path; 16 for the scoring runs)
     bool spec = true;
     float temp = 0.0f;   // the CLI's sampling (0: greedy)
+    float top_n_sigma = -1.0f;
     unsigned long long cli_seed = 1;
     bool serve_mode = false;
     bool pack_info_mode = false;
@@ -1248,6 +1253,12 @@ int main(int argc, char** argv) {
             enc_h = v.find('x') != std::string::npos ? std::atoi(v.c_str() + v.find('x') + 1) : 0;
         }
         else if (a == "--temperature") temp = (float) std::atof(val("--temperature").c_str());
+        else if (a == "--top-n-sigma" || a == "--top-nsigma") {
+            if (!strata::top_n_sigma::parse(val(a.c_str()).c_str(), top_n_sigma)) {
+                std::fprintf(stderr, "--top-n-sigma requires a finite number\n");
+                return 2;
+            }
+        }
         else if (a == "--seed") cli_seed = std::strtoull(val("--seed").c_str(), nullptr, 10);
         else if (a == "--verbose" || a == "-v") {
             o.verbose = true;
@@ -1298,7 +1309,7 @@ int main(int argc, char** argv) {
     }
     if (!o.vision_only) std::fprintf(stderr, "%s", m.describe().c_str());
     if (const char* idle = std::getenv("DS4_TEST_IDLE_MS")) std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(idle)));   // (tests: a person typing)
-    if (serve_mode) return serve(m, eos, spec, o.dspark_conf, o.pack);
+    if (serve_mode) return serve(m, eos, spec, o.dspark_conf, o.pack, top_n_sigma);
     const int window_given = window;
     if (window == 0) window = 16;   // (the scoring / profiling runs; the plain run below takes the model's feed unit)
     if (!prof_ids.empty()) return profile_run(m, prof_ids, window);
@@ -1391,7 +1402,7 @@ int main(int argc, char** argv) {
     long long d_off = 0, d_acc = 0, rounds = 0;
     bool cool = false;
     if (n > 0) {
-        int tok = m.sample(temp, 1.0f, temp > 0 ? 64 : 1, 0.0f, cli_seed, counter++);
+        int tok = m.sample(temp, 1.0f, temp > 0 ? 64 : 1, 0.0f, cli_seed, counter++, top_n_sigma);
         std::vector<int> got;
         for (;;) {
             out.push_back(tok);
@@ -1407,7 +1418,7 @@ int main(int argc, char** argv) {
                 int off = 0, acc = 0;
                 const bool try_spec = spec && !cool;
                 if (!round(m, tok, n - (int) out.size(), try_spec, o.dspark_conf, temp, 1.0f, temp > 0 ? 64 : 1, 0.0f,
-                           cli_seed, counter, got, off, acc, err)) {
+                           top_n_sigma, cli_seed, counter, got, off, acc, err)) {
                     std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
                     return 1;
                 }

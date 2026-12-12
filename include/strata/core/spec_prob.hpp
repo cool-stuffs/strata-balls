@@ -6,7 +6,7 @@
 // throws away what the draft head knows: its whole distribution q.  Here the draft layer SAMPLES its draft d from q
 // (its own Philox stream) and the verifier accepts d with probability min(1, p(d) / q(d)); on a reject it samples the
 // replacement from the residual norm(max(0, p - q)).  The output token of every row is then distributed exactly as
-// p, the target's chain (penalties -> top_k -> top_p -> min_p -> temperature), whatever q is.
+// p, the target's chain (penalties -> top_n_sigma -> top_k -> top_p -> min_p -> temperature), whatever q is.
 //
 //   p   the TARGET'S distribution at the row: the list the sampler really samples from, after penalties, top_k,
 //       top_p, min_p and temperature, renormalised.  At most 64 entries (kSelMax).  NOT the raw softmax: using it

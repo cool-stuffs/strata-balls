@@ -496,6 +496,14 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   `top_k` keeps at most 64 candidates. Penalties (`presence_penalty`, `frequency_penalty`, `repetition_penalty`,
   `penalty_last_n`; llama.cpp's `repeat_penalty` and `repeat_last_n` work too) apply to every token the speculative check
   verifies, as if decoded one at a time, and make a request 1-11% slower because more drafts are rejected.
+- **Top-n-sigma** works like llama.cpp's filter. Send `"top_n_sigma": 1.5` in a request or set
+  `"sampling": {"top_n_sigma": 1.5}` in the run config. After bias and penalties, it keeps scores at least
+  `max − 1.5 × σ` in this example. The population standard deviation σ uses the whole vocabulary, skipping
+  scores already masked with `-inf`. Then the usual `top_k` limit and other filters apply. Smaller positive
+  values keep fewer choices. Zero or less disables it (default `-1`); greedy picks do not change.
+  On the engine command line use `--top-n-sigma 1.5` or `--top-nsigma 1.5` with sampling enabled
+  (for example, `--seed 42 --temperature 0.8` on `strata generate`). In the web chat, leave the field blank
+  to inherit the server default, or enter `0` to override it.
 - Sampling defaults, in order of precedence: the request, the web page's shared Chat settings, the config's `sampling` block,
   then the model card. Without a block, thinking requests get temperature 1.0, top_p 0.95, top_k 20, and non-thinking
   requests get 0.7, 0.8, 20 with presence_penalty 1.5 (Qwen3.6-35B-A3B uses presence_penalty 1.5 in both). Greedy is only for

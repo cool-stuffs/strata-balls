@@ -17,6 +17,9 @@ const skip = !HARNESS || !resolveHarness({ env: process.env }).ok ? 'STRATA_HARN
 
 test('only the Expert settings that differ from their defaults are sent; the thinking budget only while thinking is on', () => {
   assert.equal(samplingFromExpert({}), null);
+  assert.equal(samplingFromExpert({ 'sample.topNSigma': -1 }), null);
+  assert.deepEqual(samplingFromExpert({ 'sample.topNSigma': 1.75 }), { top_n_sigma: 1.75 });
+  assert.deepEqual(samplingFromExpert({ 'sample.topNSigma': 0 }), { top_n_sigma: 0 });
   assert.equal(samplingFromExpert({ 'sample.temp': 0.6, 'sample.topP': 0.95, 'sample.topK': 40, 'sample.repeat': 1.05, 'sample.seed': -1, 'sample.speedProjection': true, 'sample.maxTokens': 0 }), null, 'all defaults: nothing');
   assert.deepEqual(samplingFromExpert({ 'sample.temp': 0.2, 'sample.topK': 10, 'sample.seed': 7, 'sample.maxTokens': 500, 'sample.speedProjection': false }),
     { temperature: 0.2, top_k: 10, seed: 7, max_tokens: 500, experimental_speed_projection: false });

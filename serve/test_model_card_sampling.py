@@ -99,6 +99,20 @@ class ModelCardSampling(unittest.TestCase):
         self.svc.shared = {}
         self.assertNotIn("temperature", self.keys())     # a config that asks for greedy gets it
 
+    def test_top_n_sigma_precedence(self):
+        from serve.server import clean_shared_defaults, sampling_defaults_from_config
+        self.assertNotIn("top_n_sigma", self.keys())
+        self.svc.sampling_defaults = sampling_defaults_from_config({"sampling": {"top_n_sigma": 2.5}})
+        self.assertIn("top_n_sigma=2.5", self.keys())
+        self.svc.shared = clean_shared_defaults({"top_n_sigma": 1.5})
+        self.assertIn("top_n_sigma=1.5", self.keys(top_n_sigma=None))
+        self.assertIn("top_n_sigma=0.75", self.keys(top_n_sigma="0.75"))
+        self.assertIn("top_n_sigma=0.0", self.keys(top_n_sigma=0))
+        self.assertIn("top_n_sigma=-1.0", self.keys(top_n_sigma=-1))
+        with urllib.request.urlopen(self.base + "/props", timeout=10) as resp:
+            params = json.load(resp)["default_generation_settings"]["params"]
+        self.assertEqual(params["top_n_sigma"], 1.5)
+
     def test_no_family_no_defaults(self):
         self.svc.model_arch = None
         self.assertEqual(self.keys(), "")

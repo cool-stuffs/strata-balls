@@ -1,6 +1,6 @@
 // src/kernels/cuda/sampler.cu - P2.S2: the sampler chain, in llama.cpp's order.
 //
-//     penalties -> top_k -> top_p -> min_p -> temperature -> pick
+//     penalties -> top_n_sigma -> top_k -> top_p -> min_p -> temperature -> pick
 //
 // THE ORDER IS THE WHOLE CONTENT OF THIS FILE.  llama.cpp builds its chain by walking `params.samplers`, whose
 // default is { PENALTIES, DRY, TOP_N_SIGMA, TOP_K, TYPICAL_P, TOP_P, MIN_P, XTC, TEMPERATURE } (`common/common.h`
@@ -25,6 +25,7 @@
 #include "strata/sycl_queue.hpp"
 #include "strata/sycl_math.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/top_n_sigma.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/emulate.hpp"
 
@@ -404,6 +405,12 @@ auto &sv = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(
 }
 #endif  // !__HIPCC__
 
+template<class Score>
+inline float sigma_width(sycl::nd_item<3> item, float n, int nv, Score score) {
+    return top_n_sigma::width(n, nv, (int) item.get_local_id(2), (int) item.get_local_range(2), score,
+        [&](auto x) { return sycl::reduce_over_group(item.get_group(), x, sycl::plus<>()); });
+}
+
 /// **THE SAMPLED PATH, ONE BLOCK PER TOKEN.**  The kernel below replaced a version that ran the whole chain
 /// in ONE THREAD per token (`<<<ceil(T/64), 64>>>`, so a 4-token window fielded four threads): `top_k` alone
 /// was `k` sequential scans of the vocabulary with an inner sweep over the already-taken list - 20 x 248,320
@@ -583,6 +590,13 @@ __dpct_inline__ void sampler_kernel(const float *__restrict__ logits,
         converged control flow. You may need to adjust the code.
         */
         item_ct1.barrier(sycl::access::fence_space::local_space);
+    }
+
+    if (p.top_n_sigma > 0.0f && k > 1) {
+        const float span = sigma_width(item_ct1, p.top_n_sigma, n_vocab, [&](int v) {
+            return apply_penalties(l[v], hit_count(v, dpct_local), p);
+        });
+        k = top_n_sigma::keep(sel_logit, k, span);
     }
 
     // ---- top_p over the top_k list (penalised logits, descending as the selection produced them), then min_p,
@@ -802,24 +816,9 @@ inline void sampled_tail_warp(const int *sel_ids, const float *sel_logit, int k,
     }
 }
 
-/// **THE ONE-BLOCK SAMPLED PATH: `sampler_kernel` WITHOUT THE `taken` SWEEP.**  Round i's candidates are the logits
-/// strictly AFTER round i-1's pick in the selection order, `s < prev_v || (s == prev_v && v > prev_i)`, which is
-/// exactly the set `taken` left: the picks so far are the first i of the order, so what comes after the last one is
-/// what has not been picked.  The round is then the same block argmax with the same tie rule, so the list is the
-/// same list in the same order.  An empty round leaves (-inf, id 0) as before, and every round after it is empty
-/// in both versions (nothing after -inf beats -inf).  O(k x n_vocab) per row instead of O(k^2 x n_vocab), then warp
-/// 0 runs the tail.  `STRATA_SAMPLER_ONE_BLOCK=1`, and the fallback when the split path cannot run.
-/*
-DPCT1110: The total declared local variable size in device function
-sampler_one_block_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
-__dpct_inline__ void
-sampler_one_block_kernel(const float *__restrict__ logits, int n_vocab,
-                         const int *__restrict__ history, int history_len,
-                         const SamplerParams p, int *__restrict__ out,
-                         uint8_t *dpct_local) {
+// Shared by the one-block selector and the split path's optional full-row reduction.
+inline auto row_scores(const float* logits, int n_vocab, const int* history, int history_len,
+                       const SamplerParams& p, uint8_t* dpct_local) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int t = item_ct1.get_group(2);
     const float* l = logits + (size_t) t * n_vocab;
@@ -857,12 +856,35 @@ sampler_one_block_kernel(const float *__restrict__ logits, int n_vocab,
         */
         item_ct1.barrier(sycl::access::fence_space::local_space);
     }
-    auto hit_count = [&](int v, uint8_t *dpct_local) -> int {
-        if (!use_bits || !(penal_bits[v >> 5] & (1u << (v & 31)))) return 0;
-        return history_count(hrow, hlen, v);
+    return [=, &p](int v) {
+        const int hits = use_bits && (penal_bits[v >> 5] & (1u << (v & 31))) ? history_count(hrow, hlen, v) : 0;
+        return apply_penalties(l[v], hits, p);
     };
+}
 
-    const int k = sampled_k(p.top_k, n_vocab);
+/// **THE ONE-BLOCK SAMPLED PATH: `sampler_kernel` WITHOUT THE `taken` SWEEP.**  Round i's candidates are the logits
+/// strictly AFTER round i-1's pick in the selection order, `s < prev_v || (s == prev_v && v > prev_i)`, which is
+/// exactly the set `taken` left: the picks so far are the first i of the order, so what comes after the last one is
+/// what has not been picked.  The round is then the same block argmax with the same tie rule, so the list is the
+/// same list in the same order.  An empty round leaves (-inf, id 0) as before, and every round after it is empty
+/// in both versions (nothing after -inf beats -inf).  O(k x n_vocab) per row instead of O(k^2 x n_vocab), then warp
+/// 0 runs the tail.  `STRATA_SAMPLER_ONE_BLOCK=1`, and the fallback when the split path cannot run.
+/*
+DPCT1110: The total declared local variable size in device function
+sampler_one_block_kernel exceeds 128 bytes and may cause high register pressure.
+Consult with your hardware vendor to find the total register size available and
+adjust the code, or use smaller sub-group size to avoid high register pressure.
+*/
+__dpct_inline__ void
+sampler_one_block_kernel(const float *__restrict__ logits, int n_vocab,
+                         const int *__restrict__ history, int history_len,
+                         const SamplerParams p, int *__restrict__ out,
+                         uint8_t *dpct_local) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int t = item_ct1.get_group(2);
+    auto score = row_scores(logits, n_vocab, history, history_len, p, dpct_local);
+
+    int k = sampled_k(p.top_k, n_vocab);
     auto &sel_ids =
         *sycl::ext::oneapi::group_local_memory_for_overwrite<int[kSelMax]>(
             sycl::ext::oneapi::this_work_item::get_work_group<3>());
@@ -886,7 +908,7 @@ sampler_one_block_kernel(const float *__restrict__ logits, int n_vocab,
         int best = n_vocab;
         for (int v = item_ct1.get_local_id(2); v < n_vocab;
              v += item_ct1.get_local_range(2)) {
-            const float s = apply_penalties(l[v], hit_count(v, dpct_local), p);
+            const float s = score(v);
             if ((s < prev_v || (s == prev_v && v > prev_i)) && s > bv) { bv = s; best = v; }
         }
         for (int off = 16; off > 0; off >>= 1) {
@@ -952,6 +974,10 @@ sampler_one_block_kernel(const float *__restrict__ logits, int n_vocab,
         // An empty round leaves (-inf, 0): nothing comes after it, as nothing was left untaken.
         prev_v = sel_logit[i];
         prev_i = sel_ids[i];
+    }
+    if (p.top_n_sigma > 0.0f && k > 1) {
+        const float span = sigma_width(item_ct1, p.top_n_sigma, n_vocab, score);
+        k = top_n_sigma::keep(sel_logit, k, span);
     }
     if (warp != 0) return;
     sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
@@ -1143,7 +1169,7 @@ sampler_split_part_kernel(const float *__restrict__ logits, int n_vocab,
 __dpct_inline__ void
 sampler_split_merge_kernel(const sycl::int2 *__restrict__ cand, int n_blocks,
                            int n_vocab, const SamplerParams p, int k,
-                           int *__restrict__ out) {
+                           const float* spans, int *__restrict__ out) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int t = item_ct1.get_group(2);
     const int lane = (int)item_ct1.get_local_id(2);
@@ -1167,6 +1193,7 @@ sampler_split_merge_kernel(const sycl::int2 *__restrict__ cand, int n_blocks,
         if (lane == 0) { sel_ids[i] = id < n_vocab ? id : 0; sel_logit[i] = v; }
     });
     sycl::group_barrier(sycl::ext::oneapi::this_work_item::get_sub_group());
+    if (spans) k = top_n_sigma::keep(sel_logit, k, spans[t]);
     sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
 }
 
@@ -1203,11 +1230,11 @@ __dpct_inline__ void coupled_stage_kernel(const SamplerParams *__restrict__ mp,
 __dpct_inline__ void coupled_penalize_kernel(
     float *__restrict__ logits, int nv, const int *__restrict__ id_to_sub,
     int id_vocab, const SamplerParams *__restrict__ dp,
-    const int *__restrict__ ring, int cap, int j, uint8_t *dpct_local) {
+    const int *__restrict__ ring, int cap, int j, float* span, uint8_t *dpct_local) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const SamplerParams p = *dp;
     const int h = strata::core::coupled_hist_len(p.penalty_last_n, cap);
-    if (h <= 0) return;
+    if (h <= 0 && !(p.top_n_sigma > 0.0f)) return;
     const int* hrow = ring + strata::core::coupled_hist_start(cap, j, h);
     auto seen = (unsigned int *)dpct_local;
     const int words = (nv + 31) / 32;
@@ -1232,6 +1259,11 @@ __dpct_inline__ void coupled_penalize_kernel(
             bit) continue;
         logits[s] = apply_penalties(logits[s], history_count(hrow, h, v), p);
     }
+    if (p.top_n_sigma > 0.0f) {
+        item_ct1.barrier();
+        const float w = sigma_width(item_ct1, p.top_n_sigma, nv, [&](int v) { return logits[v]; });
+        if (item_ct1.get_local_id(2) == 0) *span = w;
+    }
 }
 
 /// The merge of `sampler_split_merge_kernel` (lists of `kpart` entries, the request's top_k taken from them), then
@@ -1247,7 +1279,7 @@ __dpct_inline__ void coupled_merge_kernel(
             2);
     SamplerParams p = *dp;
     p.counter = strata::core::coupled_draft_counter((int64_t) step_rec[0]);
-    const int k = sampled_k(p.top_k, nv);    // <= kpart: the first k of a union lie in the first k of each list
+    int k = sampled_k(p.top_k, nv);    // <= kpart: the first k of a union lie in the first k of each list
     auto &lists = *sycl::ext::oneapi::group_local_memory_for_overwrite<
         sycl::int2[kSplitMaxBlocks * kSelMax]>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
@@ -1271,6 +1303,7 @@ __dpct_inline__ void coupled_merge_kernel(
         if (lane == 0) { sel_ids[i] = id < nv ? id : 0; sel_logit[i] = v; }
     });
     sycl::group_barrier(sycl::ext::oneapi::this_work_item::get_sub_group());
+    if (p.top_n_sigma > 0.0f) k = top_n_sigma::keep(sel_logit, k, *(const float*) (cand + n_blocks * kpart));
     if (p.greedy || p.temperature <= 0.0f) {   // never launched for greedy requests; the argmax, defensively
         if (lane == 0) { pick[0] = sel_ids[0]; prob[0] = 1.0f; }
     } else {
@@ -1365,7 +1398,7 @@ sycl::int2 *split_scratch(void *stream, size_t entries) {
     }
     if (slot->entries >= entries) return slot->ptr;
     if (slot->failed != 0 && entries >= slot->failed) return nullptr;
-    constexpr size_t kCap = (size_t) kSplitMaxRows * kSplitMaxBlocks * kSelMax;
+    constexpr size_t kCap = (size_t) kSplitMaxRows * (kSplitMaxBlocks * kSelMax + 1);
     size_t want = 2 * slot->entries < kCap ? 2 * slot->entries : kCap;
     if (want < entries) want = entries;
     sycl::int2 *ptr = nullptr;
@@ -1573,8 +1606,25 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         if (sampled_path() == SampledPath::Split && n_blocks <= kSplitMaxBlocks && n_tokens <= kSplitMaxRows &&
             !stream_capturing(stream))
             // sized for 16 rows and 64 entries at least, so a verify window or a wider top_k does not regrow it
-            scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
+            scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) *
+                                    (n_blocks * kSelMax + (p.top_n_sigma > 0.0f ? 1 : 0)));
         if (scratch != nullptr) {
+            float* spans = nullptr;
+            if (p.top_n_sigma > 0.0f && k > 1) {
+                // Full adjusted rows, not the truncated lists. One float per row after the lists.
+                spans = (float*) (scratch + (size_t) n_tokens * n_blocks * k);
+                strata::q_of(stream)->submit([&](sycl::handler& cgh) {
+                    sycl::local_accessor<uint8_t, 1> bits(sycl::range<1>(shmem ? shmem : 1), cgh);
+                    cgh.parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, (size_t) n_tokens * 1024),
+                                                        sycl::range<3>(1, 1, 1024)),
+                        [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(32)]] {
+                            auto score = row_scores(logits, n_vocab, history, history_len, p,
+                                bits.get_multi_ptr<sycl::access::decorated::no>().get());
+                            const float w = sigma_width(item, p.top_n_sigma, n_vocab, score);
+                            if (item.get_local_id(2) == 0) spans[item.get_group(2)] = w;
+                        });
+                });
+            }
             {
                 auto exp_props = sycl::ext::oneapi::experimental::properties{
                     sycl::ext::oneapi::experimental::use_root_sync};
@@ -1611,7 +1661,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
                         [=](sycl::nd_item<3> item_ct1)
                             [[sycl::reqd_sub_group_size(32)]] {
                                 sampler_split_merge_kernel(scratch, n_blocks,
-                                                           n_vocab, p, k, out);
+                                                           n_vocab, p, k, spans, out);
                             });
             }
         } else {
@@ -1675,7 +1725,7 @@ void coupled_check(const char* what) {
 
 size_t coupled_draft_scratch_bytes(int nv) {
     if (nv <= 0 || coupled_blocks(nv) > kSplitMaxBlocks) return 0;
-    return (size_t)coupled_blocks(nv) * (size_t)kSelMax * sizeof(sycl::int2);
+    return (size_t)coupled_blocks(nv) * (size_t)kSelMax * sizeof(sycl::int2) + sizeof(float);
 }
 
 void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapped_hist, SamplerParams* params,
@@ -1731,7 +1781,7 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
                     coupled_penalize_kernel(
                         logits, nv, id_to_sub, id_vocab, params, ring, cap, j,
-                        dpct_local_acc_ct1
+                        (float*) ((sycl::int2*) scratch + n_blocks * kpart), dpct_local_acc_ct1
                             .get_multi_ptr<sycl::access::decorated::no>()
                             .get());
                 });

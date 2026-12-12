@@ -10,7 +10,7 @@ const good = `{
   "exe": "/opt/strata/strata",
   "args": ["--native", "/m/a.gguf", "--max-context", "65536"],
   "env": {"STRATA_PCIE_FRAC_DEFAULT": "old"},
-  "sampling": {"temperature": 0.7, "repeat_penalty": 1.1},
+  "sampling": {"temperature": 0.7, "top_n_sigma": 1.75, "repeat_penalty": 1.1},
   "parallel": 2,
   "aliases": "chat, coding",
   "gpu": [0, 1],

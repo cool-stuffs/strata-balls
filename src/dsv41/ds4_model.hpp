@@ -117,7 +117,8 @@ public:
     /// feed(n - 1), checkpoint(slot), feed(1)
     bool feed_mark(const int* tokens, int n, int logits_rows, int slot, std::string& err);
     /// The next token from the last feed's last logit row (greedy when temperature <= 0).
-    int sample(float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter);
+    int sample(float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter,
+               float top_n_sigma = -1.0f);
     /// The last feed's logit rows on the host (rows x vocab floats).
     bool logits(std::vector<float>& out);
 
@@ -125,14 +126,15 @@ public:
     /// (y: the token at pos(), not fed yet) with their confidences, and the verification of [y, drafts]: how many of the
     /// drafts stand and the token after them (the state then holds y and the accepted drafts).  The drafts are the
     /// drafter's argmax; a sampled request passes its chain (the same temperature / top_p / top_k / min_p / seed /
-    /// counter as its verify()) so that with DS4_DSPARK_SAMPLE=1 they are drawn from the drafter's distribution, as
+    /// counter / top_n_sigma as its verify()) so that with DS4_DSPARK_SAMPLE=1 they are drawn from the drafter's distribution, as
     /// DeepSeek's reference does.  verify() keeps a draft d with probability min(1, p(d) / q(d)) over the request's
     /// chain - the speculative-sampling rule, so every token is still distributed as the model's own draw.
     int draft_block() const;
     bool draft(int y, std::vector<int>& drafts, std::vector<float>& conf, std::string& err, float temperature = 0.0f,
-               float top_p = 1.0f, int top_k = 0, float min_p = 0.0f, uint64_t seed = 0, uint64_t counter = 0);
+               float top_p = 1.0f, int top_k = 0, float min_p = 0.0f, uint64_t seed = 0, uint64_t counter = 0,
+               float top_n_sigma = -1.0f);
     bool verify(int y, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
-                uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err);
+                uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err, float top_n_sigma = -1.0f);
 
     /// Tokens a feed call takes at a time to use the chunked prompt path (all of a prompt: its chunks run as a
     /// pipeline; 16 without it).

@@ -246,6 +246,7 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
   ];
 
   const defaults = getStore().expert ?? {};
+  const sigma = defaults['sample.topNSigma'] ?? -1;
   const sampling = { temperature: defaults['sample.temp'] ?? 0.6, top_p: defaults['sample.topP'] ?? 0.95, top_k: defaults['sample.topK'] ?? 40, repeat_penalty: defaults['sample.repeat'] ?? 1.05, seed: defaults['sample.seed'] ?? -1, experimental_speed_projection: defaults['sample.speedProjection'] ?? true, ...(Number(defaults['sample.maxTokens']) > 0 ? {max_tokens: Number(defaults['sample.maxTokens'])} : {}) };
   const res = await fetch(`${baseUrl}/chat/completions`, {
     method: 'POST',
@@ -256,6 +257,7 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
       stream: true,
       stream_options: { include_usage: true },
       ...sampling,
+      ...(sigma !== -1 ? { top_n_sigma: sigma } : {}),
       ...extra,
       messages,
     }),

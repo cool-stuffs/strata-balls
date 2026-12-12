@@ -2,7 +2,7 @@
 // Ported into Strata (third_party/project-maya/NOTICE.md, LICENSE); changes are in the git history of this file.
 // src/kernels/cuda/sampler.cu - P2.S2: the sampler chain, in llama.cpp's order.
 //
-//     penalties -> top_k -> top_p -> min_p -> temperature -> pick
+//     penalties -> top_n_sigma -> top_k -> top_p -> min_p -> temperature -> pick
 //
 // THE ORDER IS THE WHOLE CONTENT OF THIS FILE.  llama.cpp builds its chain by walking `params.samplers`, whose
 // default is { PENALTIES, DRY, TOP_N_SIGMA, TOP_K, TYPICAL_P, TOP_P, MIN_P, XTC, TEMPERATURE } (`common/common.h`
@@ -16,6 +16,7 @@
 // `sampler_kernel` runs the sampled chain as `top_k` block-argmax rounds followed by the top_p / temperature /
 // draw chain (its header says why the selection must be parallel and why the tie rule keeps the semantics).
 #include "strata/dsv41/sampler.hpp"
+#include "strata/kernels/top_n_sigma.cuh"
 
 #include <cuda_runtime.h>
 
@@ -398,6 +399,11 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
             sel_logit[r] = score(ii);
         }
         __syncthreads();
+    }
+
+    if (p.top_n_sigma > 0.0f && k > 1) {
+        const float span = top_n_sigma::block_width(p.top_n_sigma, n_vocab, score);
+        k = top_n_sigma::keep(sel_logit, k, span);
     }
 
     // ---- top_p over the top_k list (penalised logits, descending as the selection produced them), then min_p,

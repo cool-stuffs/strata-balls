@@ -100,6 +100,9 @@ class Hardening(unittest.TestCase):
         for path, body, field in (
                 ("/v1/chat/completions", {**chat, "temperature": "abc"}, "temperature"),
                 ("/v1/chat/completions", {**chat, "top_k": 40.0}, "top_k"),
+                ("/v1/chat/completions", {**chat, "top_n_sigma": True}, "top_n_sigma"),
+                ("/v1/messages", {**chat, "top_n_sigma": "abc"}, "top_n_sigma"),
+                ("/v1/responses", {**responses, "top_n_sigma": 1e50}, "top_n_sigma"),
                 ("/v1/chat/completions", {**chat, "seed": "x7"}, "seed"),
                 ("/v1/messages", {**chat, "top_k": [40]}, "top_k"),
                 ("/v1/messages", {**chat, "repetition_penalty": {"a": 1}}, "repetition_penalty"),
@@ -129,6 +132,20 @@ class Hardening(unittest.TestCase):
         code, out = self.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}],
                                                        "max_tokens": 8, "temperature": "0.7", "top_k": "40"})
         self.assertEqual(code, 200, out)
+
+    def test_top_n_sigma_must_fit_an_engine_float(self):
+        from serve import runconfig
+        from serve.server import clean_shared_defaults, sampling_defaults_from_config
+        for v in (True, "oops", float("nan"), float("inf"), 1e50):
+            with self.assertRaisesRegex(SystemExit, "top_n_sigma"):
+                sampling_defaults_from_config({"sampling": {"top_n_sigma": v}})
+            with self.assertRaisesRegex(ValueError, "top_n_sigma"):
+                clean_shared_defaults({"top_n_sigma": v})
+            with self.assertRaisesRegex(ValueError, "top_n_sigma"):
+                runconfig.apply({}, {"sampling.top_n_sigma": v})
+        for v in (-1, 0, 2.25):
+            cfg, _ = runconfig.apply({}, {"sampling.top_n_sigma": v})
+            self.assertEqual(sampling_defaults_from_config(cfg), {"top_n_sigma": v})
 
     def test_llama_cpp_names_for_the_repetition_penalty(self):
         """#1819: repeat_penalty / repeat_last_n are repetition_penalty / penalty_last_n; the OpenAI-style name wins."""

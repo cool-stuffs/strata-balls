@@ -52,6 +52,7 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/top_n_sigma.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/shared_expert.hpp"
@@ -425,6 +426,7 @@ struct Options {
     uint64_t seed = 0;
     int top_k = 20;
     float top_p = 0.95f;
+    float top_n_sigma = -1.0f;
     float temperature = 1.0f;
     std::string dump_logits;          // one line of logits per generated position
     int64_t logits_stride = 1;        // storage selection; all prompt tokens remain conditioned
@@ -882,7 +884,9 @@ void usage() {
                  "                       YaRN's knobs; defaults: -1 (auto: 1 for yarn), 1, 32, 1\n"
                  "  --greedy             argmax (the default)\n"
                  "  --seed S             enable sampling with this Philox seed\n"
-                 "  --top-k N --top-p F --temperature F\n"
+                 "  --top-k N --top-p F --top-n-sigma F (alias --top-nsigma) --temperature F\n"
+                 "  --top-n-sigma F      keep logits within F standard deviations of the best before top-k\n"
+                 "                       (alias --top-nsigma; default -1, <= 0 disables)\n"
                  "  --dump-logits PATH   write one line of raw logits per position\n"
                  "  --logits-stride N    store every Nth row plus final input (default 1); N>1 requires --max-new 1\n"
                  "  --dump-residual PATH write the final R (hc x n_embd, f32) for head bisection\n"
@@ -2532,6 +2536,12 @@ int main(int argc, char** argv) {
         else if (a == "--seed") { o.seed = (uint64_t) std::atoll(next("--seed")); o.greedy = false; }
         else if (a == "--top-k") o.top_k = std::atoi(next("--top-k"));
         else if (a == "--top-p") o.top_p = (float) std::atof(next("--top-p"));
+        else if (a == "--top-n-sigma" || a == "--top-nsigma") {
+            if (!strata::top_n_sigma::parse(next(a.c_str()), o.top_n_sigma)) {
+                std::fprintf(stderr, "--top-n-sigma requires a finite number\n");
+                return 2;
+            }
+        }
         else if (a == "--temperature") o.temperature = (float) std::atof(next("--temperature"));
         else if (a == "--dump-logits") o.dump_logits = next("--dump-logits");
         else if (a == "--logits-stride") {
@@ -7168,6 +7178,7 @@ int main(int argc, char** argv) {
     sp.seed = o.seed;
     sp.top_k = o.top_k;
     sp.top_p = o.top_p;
+    sp.top_n_sigma = o.top_n_sigma;
     sp.temperature = o.temperature;
     // what this run actually samples with (the speculative loop below gets the same parameters); serve samples
     // per request instead
@@ -7178,6 +7189,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: sampling temperature=%g top_k=%d top_p=%g seed=%llu\n",
                          (double) sp.temperature, sp.top_k > 0 && sp.top_k < 64 ? sp.top_k : 64, (double) sp.top_p,
                          (unsigned long long) sp.seed);
+        if (!sp.greedy && sp.temperature > 0.0f && sp.top_n_sigma > 0.0f)
+            std::fprintf(stderr, "strata generate: top_n_sigma=%g\n", (double) sp.top_n_sigma);
     }
 
     std::FILE* dump = nullptr;
@@ -12446,10 +12459,10 @@ int main(int argc, char** argv) {
             }
             char* endp = nullptr;
             const long long max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);
-            // optional sampling keys between max_new and the ids: temperature=F, top_p=F, top_k=N, min_p=F,
+            // optional sampling keys between max_new and the ids: temperature=F, top_p=F, top_k=N, min_p=F, top_n_sigma=F,
             // penalty_last_n=N, penalty_repeat=F, penalty_freq=F, penalty_present=F, seed=N (text requests
             // only).  Absent keys keep today's behavior: greedy, no penalties.
-            float req_temperature = 0.0f, req_top_p = 1.0f;
+            float req_temperature = 0.0f, req_top_p = 1.0f, req_top_n_sigma = o.top_n_sigma;
             int req_top_k = 20;   // the sampler's own default; the sampled path REQUIRES top_k in 1..64
             unsigned long long req_seed = 0;
             float req_min_p = 0.0f, req_penalty_repeat = 1.0f, req_penalty_freq = 0.0f, req_penalty_present = 0.0f;
@@ -12497,6 +12510,7 @@ int main(int argc, char** argv) {
                     else if (key == "top_p") req_top_p = fv;
                     else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "min_p") req_min_p = fv;
+                    else if (key == "top_n_sigma") req_top_n_sigma = fv;
                     else if (key == "penalty_last_n") req_penalty_last_n = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "penalty_repeat") req_penalty_repeat = fv;
                     else if (key == "penalty_freq") req_penalty_freq = fv;
@@ -14090,6 +14104,7 @@ int main(int argc, char** argv) {
             req_sp.greedy = req_temperature <= 0.0f;
             req_sp.temperature = req_temperature;
             req_sp.top_p = req_top_p;
+            req_sp.top_n_sigma = req_top_n_sigma;
             req_sp.top_k = req_top_k;
             req_sp.seed = req_seed ? req_seed
                                    : (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count();

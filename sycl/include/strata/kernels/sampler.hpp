@@ -1,6 +1,6 @@
 // include/strata/kernels/sampler.hpp - the sampler chain, host-callable (P2.S2).
 //
-//     penalties -> top_k -> top_p -> min_p -> temperature -> pick
+//     penalties -> top_n_sigma -> top_k -> top_p -> min_p -> temperature -> pick
 //
 // llama.cpp's default chain (issue #53): ONE penalties stage, first, and temperature AFTER the truncation filters;
 // top_p cuts before min_p.  `src/kernels/cuda/sampler.cu` has the details and `sampler_parity` pins them.
@@ -26,6 +26,7 @@ struct SamplerParams {
     uint64_t seed = 0;           // drives Philox, which is counter-based on (seed, token index)
     uint64_t counter = 0;        // absolute draw index of row 0; advance across decode calls
     bool greedy = false;
+    float top_n_sigma = -1.0f;   // <= 0 disables; keep logits >= max - N * population standard deviation
 };
 
 // logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.

@@ -1,7 +1,7 @@
 // include/strata/core/coupled_draft.hpp - COUPLED DRAFT SAMPLING (STRATA_SPEC_COUPLED=1, off by default).
 //
 // Under sampling the verify window samples row t of a window at position pos0 as Philox(seed, pos0 + t) over the
-// sampler chain (penalties -> top_k -> top_p -> min_p -> temperature -> inverse-CDF pick; verify.cpp run(),
+// sampler chain (penalties -> top_n_sigma -> top_k -> top_p -> min_p -> temperature -> inverse-CDF pick; verify.cpp run(),
 // sampler.cu), and a draft is kept only when it EQUALS that row's pick.  The output is therefore a function of the
 // seed alone, whatever the drafts are: drafts only decide how many tokens a window yields.
 //

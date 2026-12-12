@@ -23,6 +23,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/top_n_sigma.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/qwen35/engine.hpp"
@@ -3011,6 +3012,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
 // ------------------------------------------------------------------------------------------------ sampling
 struct Sampling {
     float temperature = 0.f, top_p = 1.f, min_p = 0.f, repeat = 1.f, freq = 0.f, present = 0.f;
+    float top_n_sigma = -1.f;
     int top_k = 20, last_n = 0;
     unsigned long long seed = 0;
     bool needs_logits() const { return temperature > 0.f || repeat != 1.f || freq != 0.f || present != 0.f; }
@@ -3032,7 +3034,7 @@ int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>
     std::vector<int> idx(lg.size());
     for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int) i;
     std::partial_sort(idx.begin(), idx.begin() + kk, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
-    idx.resize((size_t) kk);
+    idx.resize((size_t) strata::top_n_sigma::keep_indexed(lg.data(), (int) lg.size(), idx.data(), kk, s.top_n_sigma));
     std::vector<double> p(idx.size());
     const double mx = lg[(size_t) idx[0]];
     double sum = 0;
@@ -3189,6 +3191,7 @@ struct Serve {
     // decode windows of the other slots between two chunks of a prompt read: STRATA_Q36_READ_WINDOWS (default 1; a chunk
     // takes ~0.15 s at 512 tokens, a window ~0.012 s: more windows give the decoding slots more of the time a read takes)
     int read_windows = 1;
+    float default_top_n_sigma = -1.f;
 
     explicit Serve(Engine& e) : E(e), slots((size_t) e.n_sess) {
         if (const char* v = std::getenv("STRATA_Q36_READ_WINDOWS")) read_windows = std::max(0, std::min(64, std::atoi(v)));
@@ -3451,6 +3454,7 @@ struct Serve {
         }
         const long long max_new = std::strtoll(p, &p, 10);
         Sampling smp;
+        smp.top_n_sigma = default_top_n_sigma;
         std::vector<uint64_t> img_keys;
         for (;;) {
             while (*p == ' ') ++p;
@@ -3465,6 +3469,7 @@ struct Serve {
             else if (key == "top_p") smp.top_p = std::strtof(v, nullptr);
             else if (key == "top_k") smp.top_k = std::atoi(v);
             else if (key == "min_p") smp.min_p = std::strtof(v, nullptr);
+            else if (key == "top_n_sigma") smp.top_n_sigma = std::strtof(v, nullptr);
             else if (key == "penalty_last_n") smp.last_n = std::atoi(v);
             else if (key == "penalty_repeat") smp.repeat = std::strtof(v, nullptr);
             else if (key == "penalty_freq") smp.freq = std::strtof(v, nullptr);
@@ -3725,8 +3730,9 @@ struct Serve {
     }
 };
 
-int serve(Engine& E) {
+int serve(Engine& E, float top_n_sigma) {
     Serve sv(E);
+    sv.default_top_n_sigma = top_n_sigma;
     return sv.run();
 }
 
@@ -3739,6 +3745,7 @@ int strata::qwen35::run(int argc, char** argv) {
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
+    float top_n_sigma = -1.f;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -3753,6 +3760,12 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--gpu") (void) next();   // applied by strata before the switch (CUDA/HIP_VISIBLE_DEVICES)
         else if (a == "--greedy") {}            // --tokens decodes greedily here anyway
         else if (a == "--serve") serve_mode = true;
+        else if (a == "--top-n-sigma" || a == "--top-nsigma") {
+            if (!strata::top_n_sigma::parse(next().c_str(), top_n_sigma)) {
+                std::fprintf(stderr, "--top-n-sigma requires a finite number\n");
+                return 2;
+            }
+        }
         else if (a == "--max-context" || a == "--ctx") ctx = std::atoi(next().c_str());
         else if (a == "--chunk" || a == "--prefill") { const std::string v = next(); chunk = v == "auto" ? 0 : std::atoi(v.c_str()); }
         else if (a == "--tokens") tokens = next();
@@ -3789,7 +3802,7 @@ int strata::qwen35::run(int argc, char** argv) {
         } else {
             std::fprintf(stderr,
                          "usage: strata-q36 --model GGUF [--max-context 32768] [--chunk 512] [--no-graph]\n"
-                         "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N "
+                         "       (--serve [--top-n-sigma F] | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N "
                          "--bench-tg N)\n");
             return 2;
         }
@@ -3886,7 +3899,7 @@ int strata::qwen35::run(int argc, char** argv) {
     E.bmtp = (batch_mtp || (std::getenv("STRATA_BATCH_MTP") != nullptr && std::string(std::getenv("STRATA_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
     if (batch_mtp && !E.bmtp) std::fprintf(stderr, "strata-q36: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
     if (warm) E.warmup();
-    if (serve_mode) return serve(E);
+    if (serve_mode) return serve(E, top_n_sigma);
     if (bench_pp > 0 || bench_tg > 0) {
         // llama-bench's shapes: a prompt of bench_pp tokens from a fresh state, then bench_tg tokens one at a time
         std::vector<int32_t> toks((size_t) std::max(bench_pp, 1));

@@ -523,6 +523,8 @@ void bench_sampled() {
     dpct::get_current_device().destroy_queue(s);
 }
 
+#include "top_n_sigma_parity.inc"
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -543,7 +545,7 @@ int main(int argc, char** argv) {
         bench_sampled();
         return 0;
     }
-    int bad = 0;
+    int bad = top_n_sigma_parity();
     const int NV = 512, NT = 4;
 
     // ---- fixture 1: plain greedy.  top_k = 0 (disabled), top_p = 1 (disabled), T = 1 -> argmax.

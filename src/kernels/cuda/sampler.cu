@@ -1,6 +1,6 @@
 // src/kernels/cuda/sampler.cu - P2.S2: the sampler chain, in llama.cpp's order.
 //
-//     penalties -> top_k -> top_p -> min_p -> temperature -> pick
+//     penalties -> top_n_sigma -> top_k -> top_p -> min_p -> temperature -> pick
 //
 // THE ORDER IS THE WHOLE CONTENT OF THIS FILE.  llama.cpp builds its chain by walking `params.samplers`, whose
 // default is { PENALTIES, DRY, TOP_N_SIGMA, TOP_K, TYPICAL_P, TOP_P, MIN_P, XTC, TEMPERATURE } (`common/common.h`
@@ -20,6 +20,7 @@
 //   - `sampler_kernel` (`STRATA_OLD_SAMPLER=1`), the kernel of engine 0.1.20, kept as the reference.
 // The two new ones share `sampled_tail_warp` (top_p / min_p / temperature / draw on one warp).
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/top_n_sigma.cuh"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/emulate.hpp"
@@ -380,6 +381,13 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
         __syncthreads();
     }
 
+    if (p.top_n_sigma > 0.0f && k > 1) {
+        const float span = top_n_sigma::block_width(p.top_n_sigma, n_vocab, [&](int v) {
+            return apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
+        });
+        k = top_n_sigma::keep(sel_logit, k, span);
+    }
+
     // ---- top_p over the top_k list (penalised logits, descending as the selection produced them), then min_p,
     // then temperature and one Philox draw - llama.cpp's order (issue #53).  Every thread computes the same chain
     // redundantly over `sel_*` - the arithmetic is the serial kernel's, instruction for instruction - so they
@@ -551,16 +559,9 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
     }
 }
 
-/// **THE ONE-BLOCK SAMPLED PATH: `sampler_kernel` WITHOUT THE `taken` SWEEP.**  Round i's candidates are the logits
-/// strictly AFTER round i-1's pick in the selection order, `s < prev_v || (s == prev_v && v > prev_i)`, which is
-/// exactly the set `taken` left: the picks so far are the first i of the order, so what comes after the last one is
-/// what has not been picked.  The round is then the same block argmax with the same tie rule, so the list is the
-/// same list in the same order.  An empty round leaves (-inf, id 0) as before, and every round after it is empty
-/// in both versions (nothing after -inf beats -inf).  O(k x n_vocab) per row instead of O(k^2 x n_vocab), then warp
-/// 0 runs the tail.  `STRATA_SAMPLER_ONE_BLOCK=1`, and the fallback when the split path cannot run.
-__global__ void __launch_bounds__(1024)
-sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history,
-                         int history_len, const SamplerParams p, int* __restrict__ out) {
+// The one-block selector and the split path's optional full-row reduction must read identical scores.
+__device__ __forceinline__ auto row_scores(const float* logits, int n_vocab, const int* history, int history_len,
+                                           const SamplerParams& p) {
     const int t = blockIdx.x;
     const float* l = logits + (size_t) t * n_vocab;
 
@@ -583,12 +584,36 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
                 atomicOr(&penal_bits[hrow[i] >> 5], 1u << (hrow[i] & 31));
         __syncthreads();
     }
-    auto hit_count = [&](int v) -> int {
-        if (!use_bits || !(penal_bits[v >> 5] & (1u << (v & 31)))) return 0;
-        return history_count(hrow, hlen, v);
+    return [=, &p](int v) {
+        const int hits = use_bits && (penal_bits[v >> 5] & (1u << (v & 31))) ? history_count(hrow, hlen, v) : 0;
+        return apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hits, p);
     };
+}
 
-    const int k = sampled_k(p.top_k, n_vocab);
+// The split lists alone cannot recover sigma. Store one span per row after the candidate lists,
+// on the same stream. No logit copies, host synchronization or extra launch when disabled.
+__global__ void __launch_bounds__(1024)
+sampler_sigma_kernel(const float* logits, int n_vocab, const int* history, int history_len, SamplerParams p,
+                     float* spans) {
+    auto score = row_scores(logits, n_vocab, history, history_len, p);
+    const float span = top_n_sigma::block_width(p.top_n_sigma, n_vocab, score);
+    if (threadIdx.x == 0) spans[blockIdx.x] = span;
+}
+
+/// **THE ONE-BLOCK SAMPLED PATH: `sampler_kernel` WITHOUT THE `taken` SWEEP.**  Round i's candidates are the logits
+/// strictly AFTER round i-1's pick in the selection order, `s < prev_v || (s == prev_v && v > prev_i)`, which is
+/// exactly the set `taken` left: the picks so far are the first i of the order, so what comes after the last one is
+/// what has not been picked.  The round is then the same block argmax with the same tie rule, so the list is the
+/// same list in the same order.  An empty round leaves (-inf, id 0) as before, and every round after it is empty
+/// in both versions (nothing after -inf beats -inf).  O(k x n_vocab) per row instead of O(k^2 x n_vocab), then warp
+/// 0 runs the tail.  `STRATA_SAMPLER_ONE_BLOCK=1`, and the fallback when the split path cannot run.
+__global__ void __launch_bounds__(1024)
+sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history,
+                         int history_len, const SamplerParams p, int* __restrict__ out) {
+    const int t = blockIdx.x;
+    auto score = row_scores(logits, n_vocab, history, history_len, p);
+
+    int k = sampled_k(p.top_k, n_vocab);
     __shared__ int sel_ids[kSelMax];
     __shared__ float sel_logit[kSelMax];
     __shared__ double ex[kSelMax];
@@ -601,7 +626,7 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
         float bv = __int_as_float(0xff800000);   // -inf
         int best = n_vocab;
         for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
-            const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
+            const float s = score(v);
             if ((s < prev_v || (s == prev_v && v > prev_i)) && s > bv) { bv = s; best = v; }
         }
         for (int off = 16; off > 0; off >>= 1) {
@@ -626,6 +651,10 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
         // An empty round leaves (-inf, 0): nothing comes after it, as nothing was left untaken.
         prev_v = sel_logit[i];
         prev_i = sel_ids[i];
+    }
+    if (p.top_n_sigma > 0.0f && k > 1) {
+        const float span = top_n_sigma::block_width(p.top_n_sigma, n_vocab, score);
+        k = top_n_sigma::keep(sel_logit, k, span);
     }
     if (warp != 0) return;
     sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
@@ -774,11 +803,17 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
     }
 }
 
+// The last k-list of each row has the same layout in the plain and speculative samplers.
+__device__ __forceinline__ int sigma_prefix(const float* sorted, int k, const float* spans) {
+    if (!spans) return k;
+    return top_n_sigma::keep(sorted, k, spans[blockIdx.x]);
+}
+
 /// **SPLIT STAGE 2: ONE WARP PER ROW MERGES THE BLOCK LISTS, THEN RUNS THE TAIL.**  The row's lists (at most 64 x
 /// 64 entries, 32 KB) are copied to shared memory, merged into the row's top_k list, and `sampled_tail_warp` picks.
 __global__ void __launch_bounds__(32)
 sampler_split_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vocab, const SamplerParams p, int k,
-                           int* __restrict__ out) {
+                           const float* spans, int* __restrict__ out) {
     const int t = blockIdx.x;
     const int lane = (int) threadIdx.x;
     __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
@@ -792,6 +827,7 @@ sampler_split_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vo
         if (lane == 0) { sel_ids[i] = id < n_vocab ? id : 0; sel_logit[i] = v; }
     });
     __syncwarp();
+    k = sigma_prefix(sel_logit, k, spans);
     sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
 }
 
@@ -821,10 +857,10 @@ __global__ void coupled_stage_kernel(const SamplerParams* __restrict__ mp, const
 /// subset has no logit here.  Each distinct token is penalised once: the entry whose `atomicOr` sets its bit does it.
 __global__ void coupled_penalize_kernel(float* __restrict__ logits, int nv, const int* __restrict__ id_to_sub,
                                         int id_vocab, const SamplerParams* __restrict__ dp, const int* __restrict__ ring,
-                                        int cap, int j) {
+                                        int cap, int j, float* span) {
     const SamplerParams p = *dp;
     const int h = strata::core::coupled_hist_len(p.penalty_last_n, cap);
-    if (h <= 0) return;
+    if (h <= 0 && !(p.top_n_sigma > 0.0f)) return;
     const int* hrow = ring + strata::core::coupled_hist_start(cap, j, h);
     extern __shared__ unsigned int seen[];
     const int words = (nv + 31) / 32;
@@ -839,6 +875,12 @@ __global__ void coupled_penalize_kernel(float* __restrict__ logits, int nv, cons
         if (atomicOr(&seen[s >> 5], bit) & bit) continue;
         logits[s] = apply_penalties(logits[s], history_count(hrow, h, v), p);
     }
+    // The draft distribution has its own vocabulary, penalties and sigma, even with no history.
+    if (p.top_n_sigma > 0.0f) {
+        __syncthreads();
+        const float w = top_n_sigma::block_width(p.top_n_sigma, nv, [&](int v) { return logits[v]; });
+        if (threadIdx.x == 0) *span = w;
+    }
 }
 
 /// The merge of `sampler_split_merge_kernel` (lists of `kpart` entries, the request's top_k taken from them), then
@@ -852,7 +894,7 @@ coupled_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int kp
     const int lane = (int) threadIdx.x;
     SamplerParams p = *dp;
     p.counter = strata::core::coupled_draft_counter((int64_t) step_rec[0]);
-    const int k = sampled_k(p.top_k, nv);    // <= kpart: the first k of a union lie in the first k of each list
+    int k = sampled_k(p.top_k, nv);    // <= kpart: the first k of a union lie in the first k of each list
     __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
     __shared__ int sel_ids[kSelMax];
     __shared__ float sel_logit[kSelMax];
@@ -865,6 +907,7 @@ coupled_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int kp
         if (lane == 0) { sel_ids[i] = id < nv ? id : 0; sel_logit[i] = v; }
     });
     __syncwarp();
+    if (p.top_n_sigma > 0.0f) k = sigma_prefix(sel_logit, k, (const float*) (cand + n_blocks * kpart));
     if (p.greedy || p.temperature <= 0.0f) {   // never launched for greedy requests; the argmax, defensively
         if (lane == 0) { pick[0] = sel_ids[0]; prob[0] = 1.0f; }
     } else {
@@ -947,7 +990,7 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int
     const int lane = (int) threadIdx.x;
     SamplerParams p = *dp;
     p.temperature *= tscale;   // 1 unless STRATA_SPEC_PROB_DT: any q is valid, a sharper one may be kept more often
-    const int k = sampled_k(p.top_k, nv);
+    int k = sampled_k(p.top_k, nv);
     __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
     __shared__ int sel_ids[kSelMax];
     __shared__ float sel_logit[kSelMax];
@@ -960,6 +1003,7 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int
         if (lane == 0) { sel_ids[i] = id < nv ? id : 0; sel_logit[i] = v; }
     });
     __syncwarp();
+    if (p.top_n_sigma > 0.0f) k = sigma_prefix(sel_logit, k, (const float*) (cand + n_blocks * kpart));
     int n_keep = 1;
     if (p.greedy || p.temperature <= 0.0f) {   // never launched for greedy requests; the argmax as a point mass
         if (lane == 0) { pick[0] = 0; prob[0] = 1.0f; ex[0] = 1.0; }
@@ -1010,7 +1054,7 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int
 __global__ void __launch_bounds__(32)
 spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vocab, const SamplerParams p, int k, int T,
                          const int32_t* __restrict__ dtok, const int32_t* __restrict__ qbuf, int n_q,
-                         int* __restrict__ out) {
+                         const float* spans, int* __restrict__ out) {
     const int t = blockIdx.x;
     const int lane = (int) threadIdx.x;
     __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
@@ -1025,6 +1069,7 @@ spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_voca
         if (lane == 0) { sel_ids[i] = id < n_vocab ? id : 0; sel_logit[i] = v; }
     });
     __syncwarp();
+    k = sigma_prefix(sel_logit, k, spans);
     const int n_keep = sampled_probs_warp(sel_logit, k, p, ex);
     const uint64_t pos = p.counter + (uint64_t) t;
     const int d = t < T - 1 ? dtok[t] : -1;
@@ -1166,7 +1211,7 @@ int2* split_scratch(void* stream, size_t entries) {
     }
     if (slot->entries >= entries) return slot->ptr;
     if (slot->failed != 0 && entries >= slot->failed) return nullptr;
-    constexpr size_t kCap = (size_t) kSplitMaxRows * kSplitMaxBlocks * kSelMax;
+    constexpr size_t kCap = (size_t) kSplitMaxRows * (kSplitMaxBlocks * kSelMax + 1);
     size_t want = 2 * slot->entries < kCap ? 2 * slot->entries : kCap;
     if (want < entries) want = entries;
     int2* ptr = nullptr;
@@ -1183,6 +1228,25 @@ int2* split_scratch(void* stream, size_t entries) {
     slot->ptr = ptr;
     slot->entries = want;
     return ptr;
+}
+
+// Also reserve one slot per row for the optional float span. The list layout stays unchanged.
+int2* split_buffer(void* stream, int rows, int blocks, const SamplerParams& p) {
+    const size_t stride = (size_t) blocks * kSelMax + (p.top_n_sigma > 0.0f ? 1 : 0);
+    return split_scratch(stream, (rows > 16 ? rows : 16) * stride);
+}
+
+const float* split_parts(const float* logits, int rows, int nv, const int* history, int history_len,
+                         const SamplerParams& p, int k, int blocks, int2* scratch, cudaStream_t stream) {
+    float* spans = nullptr;
+    if (p.top_n_sigma > 0.0f && k > 1) {
+        spans = (float*) (scratch + (size_t) rows * blocks * k);
+        const unsigned bytes = p.penalty_last_n > 0 ? ((nv + 31) / 32) * sizeof(unsigned) : 0;
+        sampler_sigma_kernel<<<rows, 1024, bytes, stream>>>(logits, nv, history, history_len, p, spans);
+    }
+    sampler_split_part_kernel<<<dim3((unsigned) blocks, (unsigned) rows), kSplitWarps * 32, 0, stream>>>(
+        logits, nv, history, history_len, p, k, blocks, scratch);
+    return spans;
 }
 
 }  // namespace
@@ -1277,13 +1341,12 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         if (sampled_path() == SampledPath::Split && n_blocks <= kSplitMaxBlocks && n_tokens <= kSplitMaxRows &&
             !stream_capturing(stream))
             // sized for 16 rows and 64 entries at least, so a verify window or a wider top_k does not regrow it
-            scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
+            scratch = split_buffer(stream, n_tokens, n_blocks, p);
         if (scratch != nullptr) {
-            sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * 32, 0,
-                                        (cudaStream_t) stream>>>(logits, n_vocab, history, history_len, p, k,
-                                                                 n_blocks, scratch);
+            const float* spans = split_parts(logits, n_tokens, n_vocab, history, history_len, p, k, n_blocks,
+                                             scratch, (cudaStream_t) stream);
             sampler_split_merge_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
-                scratch, n_blocks, n_vocab, p, k, out);
+                scratch, n_blocks, n_vocab, p, k, spans, out);
         } else {
             sampler_one_block_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
                 logits, n_vocab, history, history_len, p, out);
@@ -1311,7 +1374,7 @@ void coupled_check(const char* what) {
 
 size_t coupled_draft_scratch_bytes(int nv) {
     if (nv <= 0 || coupled_blocks(nv) > kSplitMaxBlocks) return 0;
-    return (size_t) coupled_blocks(nv) * (size_t) kSelMax * sizeof(int2);
+    return (size_t) coupled_blocks(nv) * (size_t) kSelMax * sizeof(int2) + sizeof(float);  // draft sigma span
 }
 
 void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapped_hist, SamplerParams* params,
@@ -1331,7 +1394,7 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
         std::exit(1);
     }
     coupled_penalize_kernel<<<1, 1024, (unsigned) ((nv + 31) / 32) * sizeof(unsigned), s>>>(logits, nv, id_to_sub,
-                                                                                           id_vocab, params, ring, cap, j);
+        id_vocab, params, ring, cap, j, (float*) ((int2*) scratch + n_blocks * kpart));
     coupled_check("coupled_penalize");
     // the selection of the split sampler, unchanged: every 4,096-logit block's first `kpart` (the widest list,
     // since the request's top_k is only known on the device), penalties already applied above
@@ -1354,12 +1417,12 @@ bool sample_tokens_spec(const float* logits, int n_tokens, int n_vocab, const in
     if (sampled_path() != SampledPath::Split || n_blocks > kSplitMaxBlocks || n_tokens > kSplitMaxRows ||
         stream_capturing(stream))
         return false;
-    int2* scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
+    int2* scratch = split_buffer(stream, n_tokens, n_blocks, p);
     if (scratch == nullptr) return false;
-    sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * 32, 0,
-                                (cudaStream_t) stream>>>(logits, n_vocab, history, history_len, p, k, n_blocks, scratch);
+    const float* spans = split_parts(logits, n_tokens, n_vocab, history, history_len, p, k, n_blocks,
+                                     scratch, (cudaStream_t) stream);
     spec_verify_merge_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(scratch, n_blocks, n_vocab, p, k,
-                                                                                    n_tokens, dtok, qbuf, n_q, out);
+                                                                                    n_tokens, dtok, qbuf, n_q, spans, out);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "sample_tokens_spec launch: %s\n", cudaGetErrorString(e));
@@ -1379,7 +1442,7 @@ void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const in
         std::exit(1);
     }
     coupled_penalize_kernel<<<1, 1024, (unsigned) ((nv + 31) / 32) * sizeof(unsigned), s>>>(logits, nv, id_to_sub,
-                                                                                           id_vocab, params, ring, cap, j);
+        id_vocab, params, ring, cap, j, (float*) ((int2*) scratch + n_blocks * kpart));
     coupled_check("spec_penalize");
     sampler_split_part_kernel<<<dim3((unsigned) n_blocks, 1u), kSplitWarps * 32, 0, s>>>(
         logits, nv, nullptr, 0, SamplerParams{}, kpart, n_blocks, (int2*) scratch);

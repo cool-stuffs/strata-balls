@@ -27,6 +27,7 @@ const SAMPLING = Object.freeze({
   'sample.temp': ['temperature', 0.6],
   'sample.topP': ['top_p', 0.95],
   'sample.topK': ['top_k', 40],
+  'sample.topNSigma': ['top_n_sigma', -1],
   'sample.repeat': ['repeat_penalty', 1.05],
   'sample.seed': ['seed', -1],
 });

@@ -905,7 +905,7 @@ struct Model::Impl {
     strata::dsv41k::SpecList* d_specq = nullptr;
     std::vector<strata::dsv41k::SpecList> h_specq = std::vector<strata::dsv41k::SpecList>(kWin);
     bool drafts_q = false;
-    float dq_temp = 0.0f, dq_top_p = 1.0f, dq_min_p = 0.0f;
+    float dq_temp = 0.0f, dq_top_p = 1.0f, dq_min_p = 0.0f, dq_top_n_sigma = -1.0f;
     int dq_top_k = 0;
     uint64_t dq_seed = 0, dq_counter = 0;
     // (tests) DS4_DSPARK_SAMPLE=1: a sampled request's drafts drawn from the drafter's distribution through the
@@ -6681,13 +6681,14 @@ struct Model::Impl {
     }
 
     bool draft(int y, std::vector<int>& out, std::vector<float>& conf, std::string& err, float temperature, float top_p,
-               int top_k, float min_p, uint64_t seed, uint64_t counter) {
+               int top_k, float min_p, uint64_t seed, uint64_t counter, float top_n_sigma) {
         const double t0 = now_ms();
         drafts_q = temperature > 0.0f && sample_drafts;
         dq_temp = temperature;
         dq_top_p = top_p;
         dq_top_k = top_k;
         dq_min_p = min_p;
+        dq_top_n_sigma = top_n_sigma;
         dq_seed = seed;
         dq_counter = counter;
         const bool ok = draft_(y, out, conf, err);
@@ -6804,6 +6805,7 @@ struct Model::Impl {
                 sp.top_p = dq_top_p;
                 sp.top_k = dq_top_k;
                 sp.min_p = dq_min_p;
+                sp.top_n_sigma = dq_top_n_sigma;
                 sp.seed = dq_seed;
             }
             for (int i = 0; i < T; ++i) {   // the markov bias of the token before, then that position's draft
@@ -6848,7 +6850,7 @@ struct Model::Impl {
     }
 
     int sample_row(int row, float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter,
-                   const float* bias) {
+                   const float* bias, float top_n_sigma) {
         Dev& d = devs[(size_t) head_dev];
         cudaSetDevice(d.id);
         strata::dsv41k::SamplerParams sp;
@@ -6857,6 +6859,7 @@ struct Model::Impl {
         sp.top_p = top_p;
         sp.top_k = top_k;
         sp.min_p = min_p;
+        sp.top_n_sigma = top_n_sigma;
         sp.seed = seed;
         sp.counter = counter;
         sp.logit_bias = bias;
@@ -6869,11 +6872,11 @@ struct Model::Impl {
 
     // [y, drafts] at positions pos ..: the trunk's verdict, its next token, and the state back to what it kept.
     // Greedy: the drafts the trunk's argmax agrees with.  Sampled: the speculative-sampling rule over the request's own
-    // chain (top_k, top_p, min_p, temperature): draft d stands with probability min(1, p(d) / q(d)), q the distribution
+    // chain (top_n_sigma, top_k, top_p, min_p, temperature): draft d stands with probability min(1, p(d) / q(d)), q the distribution
     // it was drawn from (the drafter's argmax: a point at d, so p(d)), a rejected one is replaced by a draw from the
     // residual max(0, p - q) - so each kept token is distributed as the trunk's own draw.
     bool verify(int y, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
-                uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err) {
+                uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err, float top_n_sigma) {
         const int n = (int) std::min<size_t>(drafts.size(), (size_t) kWin - 1);
         const int T = n + 1, V = g.vocab;
         const int64_t p0 = pos;
@@ -6904,7 +6907,7 @@ struct Model::Impl {
             // request's chain - the top_k / top_p / min_p cut included (the drafter's argmax can lie outside it: p(d) 0,
             // never kept); past the first rejection the rows do not count
             const bool own = drafts_q && dq_temp == temperature && dq_top_p == top_p && dq_top_k == top_k &&
-                             dq_min_p == min_p && dq_seed == seed && dq_counter == counter;
+                             dq_min_p == min_p && dq_top_n_sigma == top_n_sigma && dq_seed == seed && dq_counter == counter;
             if (!own) {   // the drafter's argmax: q a point at each draft
                 for (int i = 0; i < n; ++i) {
                     h_specq[(size_t) i].n = 1;
@@ -6922,13 +6925,15 @@ struct Model::Impl {
             sp.top_p = top_p;
             sp.top_k = top_k;
             sp.min_p = min_p;
+            sp.top_n_sigma = top_n_sigma;
             sp.seed = seed;
             sp.counter = counter;
             strata::dsv41k::sample_verify(hd.logits, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st);
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
-            next = m < n ? h_idx[m] : sample_row(n, temperature, top_p, top_k, min_p, seed, counter + (uint64_t) n, nullptr);
+            next = m < n ? h_idx[m] : sample_row(n, temperature, top_p, top_k, min_p, seed,
+                                                  counter + (uint64_t) n, nullptr, top_n_sigma);
         }
         drafts_q = false;
         rollback(p0, T, m + 1);
@@ -9231,7 +9236,7 @@ struct Model::Impl {
         return true;
     }
 
-    int sample(float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter) {
+    int sample(float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter, float top_n_sigma) {
         Dev& d = devs[(size_t) head_dev];
         cudaSetDevice(d.id);
         strata::dsv41k::SamplerParams sp;
@@ -9240,6 +9245,7 @@ struct Model::Impl {
         sp.top_p = top_p;
         sp.top_k = top_k;
         sp.min_p = min_p;
+        sp.top_n_sigma = top_n_sigma;
         sp.seed = seed;
         sp.counter = counter;
         strata::dsv41k::sample_tokens(d.logits + (size_t) std::max(0, n_logits - 1) * g.vocab, 1, g.vocab, nullptr, 0,
@@ -9354,8 +9360,8 @@ int Model::feed_unit() const { return p_->chunk > 0 ? std::max(p_->chunk, (int) 
 void Model::set_progress(std::function<void(int64_t)> f) { p_->progress = std::move(f); }
 void Model::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
 bool Model::cancelled() const { return p_->halted; }
-int Model::sample(float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {
-    return p_->sample(t, tp, tk, mp, seed, counter);
+int Model::sample(float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter, float top_n_sigma) {
+    return p_->sample(t, tp, tk, mp, seed, counter, top_n_sigma);
 }
 bool Model::logits(std::vector<float>& out) { return p_->logits(out); }
 int Model::image_token() const { return p_->img_tok; }
@@ -9369,12 +9375,12 @@ void Model::set_images(std::vector<Image> images) {
 }
 int Model::draft_block() const { return p_->g.n_mtp > 0 ? p_->g.d_block : 0; }
 bool Model::draft(int y, std::vector<int>& d, std::vector<float>& c, std::string& err, float t, float tp, int tk,
-                  float mp, uint64_t seed, uint64_t counter) {
-    return p_->draft(y, d, c, err, t, tp, tk, mp, seed, counter);
+                  float mp, uint64_t seed, uint64_t counter, float top_n_sigma) {
+    return p_->draft(y, d, c, err, t, tp, tk, mp, seed, counter, top_n_sigma);
 }
 bool Model::verify(int y, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter,
-                   int& accepted, int& next, std::string& err) {
-    return p_->verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err);
+                   int& accepted, int& next, std::string& err, float top_n_sigma) {
+    return p_->verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err, top_n_sigma);
 }
 int64_t Model::pos() const { return p_->pos; }
 int64_t Model::max_context() const { return p_->o.max_context; }

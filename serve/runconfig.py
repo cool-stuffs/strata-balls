@@ -25,6 +25,8 @@ EDITABLE = [
     ("sampling.top_p", ("sampling", "0<x<=1"), "Default top_p for requests that send none"),
     ("sampling.top_k", ("sampling", "1..64"), "Default top_k for requests that send none (1-64)"),
     ("sampling.min_p", ("sampling", "0<=x<=1"), "Default min_p for requests that send none"),
+    ("sampling.top_n_sigma", ("sampling", "float32"),
+     "Keep tokens within this many standard deviations of the best score before top-k (0 or less: off)"),
     ("reasoning_budget_tokens", "int>=0", "Cap the thinking of every request at this many tokens (0 or empty: no cap)"),
     ("fit_max_tokens", "bool", "Shorten a max_tokens that does not fit the context (on by default); off: answer 400 like llama.cpp"),
     ("anthropic_thinking", ("enum", ["model", "on_request"]),
@@ -75,6 +77,11 @@ def view(cfg: dict, path: str | Path) -> dict:
             "note": "Saved to the run config; used from the next start of the model."}
 
 
+def finite_float32(v):
+    # The wire format is decimal, but the engine reads a float. Reject NaN, infinities and overflow.
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) <= float.fromhex("0x1.fffffep+127")
+
+
 def _number(key, v, whole=False, lo=0.0, hi=None, lo_open=False):
     if isinstance(v, bool) or not isinstance(v, (int, float)) or (whole and v != int(v)) or \
             (v <= lo if lo_open else v < lo) or (hi is not None and v > hi):
@@ -114,6 +121,10 @@ def check(key: str, v, cfg: dict):
     if k == "arg":
         return _number(key, v, whole=True)
     rule = kind[1]                                     # a sampling key: the server's own rules
+    if rule == "float32":
+        if not finite_float32(v):
+            raise ValueError(f"{key}: expected a finite number")
+        return float(v)
     if rule == "num>=0":
         return float(_number(key, v))
     if rule == "0<x<=1":
