@@ -1,0 +1,2180 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6ee7433..6bdf230 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -279,6 +279,9 @@ if(STRATA_BUILD_TESTS)
+   add_executable(logit_bias_test src/core/logit_bias_test.cpp)
+   target_include_directories(logit_bias_test PRIVATE include)
+   add_test(NAME logit_bias_test COMMAND logit_bias_test)
++  add_executable(top_n_sigma_test tests/core/top_n_sigma_test.cpp)
++  target_include_directories(top_n_sigma_test PRIVATE include)
++  add_test(NAME top_n_sigma_test COMMAND top_n_sigma_test)
+   # the reader refuses a duplicate tensor name at open, naming it (a synthetic GGUF: no model, no GPU)
+   add_executable(gguf_reader_test src/artifact/gguf_reader_test.cpp)
+   target_link_libraries(gguf_reader_test PRIVATE strata_artifact)
+diff --git a/apps/host/server/agent/llm-shape.mjs b/apps/host/server/agent/llm-shape.mjs
+index e0e4f03..f526663 100644
+--- a/apps/host/server/agent/llm-shape.mjs
++++ b/apps/host/server/agent/llm-shape.mjs
+@@ -27,6 +27,7 @@ const SAMPLING = Object.freeze({
+   'sample.temp': ['temperature', 0.6],
+   'sample.topP': ['top_p', 0.95],
+   'sample.topK': ['top_k', 40],
++  'sample.topNSigma': ['top_n_sigma', -1],
+   'sample.repeat': ['repeat_penalty', 1.05],
+   'sample.seed': ['seed', -1],
+ });
+diff --git a/apps/host/server/catalog.mjs b/apps/host/server/catalog.mjs
+index 8a326af..e6f300f 100644
+--- a/apps/host/server/catalog.mjs
++++ b/apps/host/server/catalog.mjs
+@@ -91,6 +91,7 @@ export function expertParams(cores = null) {
+     { id: 'sample.temp', group: 'Sampling', label: 'Temperature', effect: 'Randomness of the answer', type: 'number', value: 0.6, recommended: 0.6 },
+     { id: 'sample.topP', group: 'Sampling', label: 'Top-p', effect: 'Nucleus sampling cutoff', type: 'number', value: 0.95, recommended: 0.95 },
+     { id: 'sample.topK', group: 'Sampling', label: 'Top-k', effect: 'Candidate pool size', type: 'number', value: 40, recommended: 40 },
++    { id: 'sample.topNSigma', group: 'Sampling', label: 'Top-n-sigma', effect: 'Standard deviations below the best token score', type: 'number', value: -1, recommended: -1 },
+     { id: 'sample.repeat', group: 'Sampling', label: 'Repeat penalty', effect: 'Discourages loops', type: 'number', value: 1.05, recommended: 1.05 },
+     { id: 'sample.seed', group: 'Sampling', label: 'Seed', effect: 'Fixes output for repeatability', type: 'number', value: -1, recommended: -1 },
+ 
+diff --git a/apps/host/server/engine.mjs b/apps/host/server/engine.mjs
+index 63be845..1dbcf34 100644
+--- a/apps/host/server/engine.mjs
++++ b/apps/host/server/engine.mjs
+@@ -246,13 +246,13 @@ export async function validate(draft = {}) {
+   for (const [key, options] of Object.entries(enums)) if (!options.includes(beginner[key])) addError(key, 'choose a supported value.');
+   if (typeof beginner.readImages !== 'boolean' || beginner.readImages) addError('readImages', 'image input is not supported by this host.');
+   const limits = {
+-    'sample.temp': [0, 2], 'sample.topP': [0, 1], 'sample.topK': [0, 10000], 'sample.repeat': [0.5, 3],
++    'sample.temp': [0, 2], 'sample.topP': [0, 1], 'sample.topK': [0, 10000], 'sample.topNSigma': [-1, 10], 'sample.repeat': [0.5, 3],
+     'sample.seed': [-1, 2147483647], 'sample.maxTokens': [0, 1048576], 'perf.threads': [1, 1024], 'perf.batch': [1, 65536],
+     'perf.draftDepth': [1, 64], 'mem.expertCache': [0, 10000], 'server.port': [1, 65535],
+     'server.parallel': [1, 64], 'server.queue': [0, 10000], 'server.timeout': [1, 86400],
+     'adv.rope': [0.01, 100], 'adv.ropeBase': [1, 1000000000],
+   };
+-  const fractional = new Set(['sample.temp', 'sample.topP', 'sample.repeat', 'adv.rope']);
++  const fractional = new Set(['sample.temp', 'sample.topP', 'sample.topNSigma', 'sample.repeat', 'adv.rope']);
+   for (const p of expertParams(hw.cpu.cores)) {
+     const value = values[p.id];
+     if (p.type === 'number') {
+diff --git a/apps/host/server/inference.mjs b/apps/host/server/inference.mjs
+index 838348e..f78508b 100644
+--- a/apps/host/server/inference.mjs
++++ b/apps/host/server/inference.mjs
+@@ -246,6 +246,7 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
+   ];
+ 
+   const defaults = getStore().expert ?? {};
++  const sigma = defaults['sample.topNSigma'] ?? -1;
+   const sampling = { temperature: defaults['sample.temp'] ?? 0.6, top_p: defaults['sample.topP'] ?? 0.95, top_k: defaults['sample.topK'] ?? 40, repeat_penalty: defaults['sample.repeat'] ?? 1.05, seed: defaults['sample.seed'] ?? -1, experimental_speed_projection: defaults['sample.speedProjection'] ?? true, ...(Number(defaults['sample.maxTokens']) > 0 ? {max_tokens: Number(defaults['sample.maxTokens'])} : {}) };
+   const res = await fetch(`${baseUrl}/chat/completions`, {
+     method: 'POST',
+@@ -256,6 +257,7 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
+       stream: true,
+       stream_options: { include_usage: true },
+       ...sampling,
++      ...(sigma !== -1 ? { top_n_sigma: sigma } : {}),
+       ...extra,
+       messages,
+     }),
+diff --git a/apps/host/server/native-settings.mjs b/apps/host/server/native-settings.mjs
+index dba90f9..594d29d 100644
+--- a/apps/host/server/native-settings.mjs
++++ b/apps/host/server/native-settings.mjs
+@@ -1,4 +1,5 @@
+ import { validMcpName, MCP_NAME_HELP } from './mcp-names.mjs';
++export const SIGMA_RANGE = [-3.4028234663852886e38, 3.4028234663852886e38]; // any finite engine float
+ /** Editable native keys. Unknown config keys and program paths stay intact. */
+ export const NATIVE_FIELDS=[
+  {id:'reasoning_budget_tokens',label:'Thinking token budget',group:'Responses',type:'number',min:0,max:1048576,hint:'Leave blank for the model default.'},
+@@ -41,7 +42,7 @@ export function validateNativeSettings(values){
+ 
+   if(key==='args'){if(!Array.isArray(value)||value.length>200||value.some(v=>typeof v!=='string'||v.length>4000||/[\n\r\0]/.test(v))||value.some(v=>['--host','--port','--api-key'].includes(v)))throw new Error('Engine arguments must be text values. Network access stays managed by Strata.');result.args=[...value];continue;}
+   if(key==='env'){if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Engine environment must be an object.');const env={};for(const [name,text] of Object.entries(value)){if(!/^STRATA_[A-Z0-9_]+$/.test(name)||typeof text!=='string'||text.length>4000||text.includes('\0'))throw new Error('Use STRATA_ environment flags with text values.');env[name]=text;}result.env=env;continue;}
+-  if(key==='sampling'){if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Sampling must be an object.');const limits={temperature:[0,10],top_p:[Number.MIN_VALUE,1],top_k:[1,64],min_p:[0,1],repetition_penalty:[Number.MIN_VALUE,10],presence_penalty:[0,10],frequency_penalty:[0,10],penalty_last_n:[0,1048576],seed:[1,2147483647]};for(const [name,n] of Object.entries(value)){if(name==='experimental_speed_projection'){if(typeof n!=='boolean')throw new Error('Speed projection must be on or off.');continue;}if(!limits[name]||!Number.isFinite(n)||(['top_k','seed','penalty_last_n'].includes(name)&&!Number.isInteger(n))||n<limits[name][0]||n>limits[name][1])throw new Error(`Choose a valid sampling ${name}.`);}result.sampling={...value};continue;}
++  if(key==='sampling'){if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Sampling must be an object.');const limits={temperature:[0,10],top_p:[Number.MIN_VALUE,1],top_k:[1,64],min_p:[0,1],top_n_sigma:SIGMA_RANGE,repetition_penalty:[Number.MIN_VALUE,10],presence_penalty:[0,10],frequency_penalty:[0,10],penalty_last_n:[0,1048576],seed:[1,2147483647]};for(const [name,n] of Object.entries(value)){if(name==='experimental_speed_projection'){if(typeof n!=='boolean')throw new Error('Speed projection must be on or off.');continue;}if(!limits[name]||!Number.isFinite(n)||(['top_k','seed','penalty_last_n'].includes(name)&&!Number.isInteger(n))||n<limits[name][0]||n>limits[name][1])throw new Error(`Choose a valid sampling ${name}.`);}result.sampling={...value};continue;}
+   const field=NATIVE_FIELDS.find(f=>f.id===key);if(!field)throw new Error(`Unknown native setting: ${key}`);
+   if(value===null||value===''){result[key]=null;continue;}
+   if(field.type==='number'&&(!Number.isFinite(value)||value<field.min||value>field.max||!Number.isInteger(value)))throw new Error(`${field.label}: choose a whole number from ${field.min} to ${field.max}.`);
+diff --git a/apps/host/server/run-config-check.mjs b/apps/host/server/run-config-check.mjs
+index fc8956a..cd831fc 100644
+--- a/apps/host/server/run-config-check.mjs
++++ b/apps/host/server/run-config-check.mjs
+@@ -10,7 +10,7 @@
+  * Each issue is { level, code, key, line, params, message }: `code` and `params` are what the screen translates (src/lib/run-config-issues.ts),
+  * `message` is the same sentence in English for logs and the Details of a refused start.
+  */
+-import { NATIVE_FIELDS } from './native-settings.mjs';
++import { NATIVE_FIELDS, SIGMA_RANGE } from './native-settings.mjs';
+ 
+ /** Every top-level key a run config may carry: what setup writes, what serve/server.py reads, the app's own fields. */
+ export const KNOWN_KEYS = new Set([
+@@ -28,7 +28,7 @@ export const KNOWN_KEYS = new Set([
+ const BOOLS = new Set(['open_browser', 'prevent_sleep', 'elastic', 'env_to_user', 'gpus_asked', 'batch_telemetry', 'tool_call_recovery', 'reasoning_loop_recovery']);
+ const NUMBERS = { port: [1, 65535], max_queue: [0, 1e6], queue_timeout: [0, 1e6], threads: [1, 4096], elastic_idle_s: [0, 1e7], min_free_vram_mib: [0, 1e7] };
+ const REASONING = ['none', 'low', 'medium', 'high'];
+-const SAMPLING = { temperature: [0, 10], top_p: [0, 1], top_k: [1, 64], min_p: [0, 1], presence_penalty: [-10, 10], repetition_penalty: [0, 10], repeat_penalty: [0, 10], frequency_penalty: [-10, 10], penalty_last_n: [0, 1048576], repeat_last_n: [0, 1048576], seed: [0, 4294967295] };
++const SAMPLING = { temperature: [0, 10], top_p: [0, 1], top_k: [1, 64], min_p: [0, 1], top_n_sigma: SIGMA_RANGE, presence_penalty: [-10, 10], repetition_penalty: [0, 10], repeat_penalty: [0, 10], frequency_penalty: [-10, 10], penalty_last_n: [0, 1048576], repeat_last_n: [0, 1048576], seed: [0, 4294967295] };
+ const WHOLE = new Set(['top_k', 'penalty_last_n', 'repeat_last_n', 'seed']);
+ 
+ function distance(a, b) {
+diff --git a/apps/host/server/supervisor.mjs b/apps/host/server/supervisor.mjs
+index c97d361..1f2edeb 100644
+--- a/apps/host/server/supervisor.mjs
++++ b/apps/host/server/supervisor.mjs
+@@ -165,6 +165,8 @@ export function buildArgs({ modelPath, config, hardware, port = state.port }) {
+     '--top-k', String(params.get('sample.topK') ?? 40),
+     '--repeat-penalty', String(params.get('sample.repeat') ?? 1.05),
+   );
++  const sigma = Number(params.get('sample.topNSigma') ?? -1);
++  if (sigma > 0) args.push('--top-n-sigma', String(sigma));
+   const seed = Number(params.get('sample.seed') ?? -1);
+   if (seed >= 0) args.push('--seed', String(seed));
+ 
+diff --git a/apps/host/src/app/SamplingDrawer.tsx b/apps/host/src/app/SamplingDrawer.tsx
+index 2294ac3..8ab4a24 100644
+--- a/apps/host/src/app/SamplingDrawer.tsx
++++ b/apps/host/src/app/SamplingDrawer.tsx
+@@ -69,6 +69,7 @@ export function SamplingDrawer({ open, onClose }: {
+         {tr(slider('sample.temp', 'Temperature', 0, 2, .05, 'Lower is focused; higher is more varied.'))}
+         {tr(slider('sample.topP', 'Top-p', 0, 1, .01, 'Limits sampling to the most likely vocabulary.'))}
+         {tr(slider('sample.topK', 'Top-k', 0, 200, 1, 'Candidate tokens. Zero removes this limit.'))}
++        {tr(slider('sample.topNSigma', 'Top-n-sigma', -1, 10, .05, 'Standard deviations below the best token score. −1 uses the server default; 0 turns the filter off.'))}
+       </div> : <div className="stack">
+         {tr(slider('sample.repeat', 'Repetition penalty', .5, 3, .01, 'Above 1 discourages repeated text.'))}
+         <div className="sampling-number-grid">{tr(numberFields.map(field => { const problem = problemOf(field); const note = problem ? tr(problem.text, problem.args) : null; return <label className="input-field" key={field.id}><span>{tr(field.label)}</span><input className="st-input" type="number" inputMode="numeric" min={field.min} max={field.max} step={1} disabled={pending || !engine} value={typed[field.id] ?? String(Number(value(field.id)))} aria-invalid={problem ? true : undefined} aria-describedby={`response-note-${field.id}`} onChange={e => { const text = e.target.value; setTyped(prev => ({ ...prev, [field.id]: text })); const check = checkWholeNumber(text, field.min, field.max); if (check.ok) setLocal(prev => ({ ...prev, [field.id]: check.value })); }}/><small id={`response-note-${field.id}`} className={problem ? 'field-problem' : 'muted'} role={problem ? 'alert' : undefined}>{note ?? tr(field.id === 'sample.seed' ? '−1 chooses a random seed.' : '0 uses the engine default.')}</small></label>; }))}</div>
+diff --git a/apps/host/src/components/NativeSettings.tsx b/apps/host/src/components/NativeSettings.tsx
+index f9cd893..7409c7d 100644
+--- a/apps/host/src/components/NativeSettings.tsx
++++ b/apps/host/src/components/NativeSettings.tsx
+@@ -98,7 +98,7 @@ export function NativeSettings({ model }: {
+     </details>;
+     const rows = (native?.fields ?? []).filter(f => (!f.forModel || (model.toLowerCase().includes(f.forModel) && (f.id !== 'ds_experts' || dsExperts))) && `${tr(f.label)} ${f.id} ${tr(f.group)}`.toLowerCase().includes(query.toLowerCase()));
+     return <details className="native-settings"><summary>{tr("Native engine settings")}</summary>{tr(tuned?.changed?.length ? <div className="native-tuned"><p className="small"><strong>{tr("Your tuning '{0}' sets", [tuned.preset?.name ?? ''])}</strong></p><ul>{tuned.changed.map(c => { const d = describeChange(c); return <li key={c.flag}><span>{d.name}</span><b>{d.now || tr('off')}</b>{d.was !== null ? <small className="muted">{tr("was {0}", [d.was])}</small> : null}</li>; })}</ul></div> : null)}<p className="small muted">{tr(!original ? 'Reading saved settings… ' : '')}{tr("Settings for this model. Blank values use Strata\u2019s defaults.")}</p><div className="editor-tabs" role="tablist" aria-label={tr("Native settings editor")}>{tr(['fields', 'json', 'tools'].map(t => <button key={t} role="tab" aria-selected={tab === t} onClick={() => chooseTab(t)}>{tr(t === 'fields' ? 'Parameters' : t === 'json' ? 'JSON' : 'MCP tools')}</button>))}</div>
+-  {tr(tab === 'fields' ? <><input className="st-input" type="search" aria-label={tr("Search native parameters")} placeholder={tr("Search parameters…")} value={query} onChange={e => setQuery(e.target.value)}/>{tr(['Responses', 'GPU & memory', 'Serving', 'Image reading', 'Tools', 'Recovery'].map(group => rows.some(f => f.group === group) ? <section className="native-settings-group" key={group}><h3 className="h4">{tr(group)}</h3>{tr(rows.filter(f => f.group === group).map(f => <label className="native-setting-row" key={f.id}><span><strong>{tr(f.label)}</strong>{tr(f.supported === false ? <small>{tr("Requires a newer Strata installation.")}</small> : f.hint ? <small>{tr(f.hint)}</small> : null)}</span><NativeFieldInput field={f} value={values[f.id]} onChange={v => change(f.id, v)}/></label>))}</section> : null))}<section className="native-settings-group"><h3 className="h4">{tr("Sampling")}</h3>{tr([['temperature', 'Temperature'], ['top_p', 'Top-p'], ['top_k', 'Top-k'], ['min_p', 'Min-p'], ['repetition_penalty', 'Repetition penalty'], ['presence_penalty', 'Presence penalty'], ['frequency_penalty', 'Frequency penalty'], ['penalty_last_n', 'Penalty window'], ['seed', 'Seed']].map(([id, label]) => <label className="native-setting-row" key={id}><span><strong>{tr(label)}</strong></span><DecimalInput ariaLabel={tr("Native {0}", [label])} value={values.sampling?.[id] ?? null} onChange={n => { const sampling = { ...values.sampling }; if (n === null) delete sampling[id]; else sampling[id] = n; change('sampling', sampling); }}/></label>))}</section></> : tab === 'json' ? <><p className="small muted">{tr("Engine arguments and STRATA environment flags are editable here. Program paths and network access remain managed by the host.")}</p><textarea className="st-input native-json" aria-label={tr("Native configuration JSON")} spellCheck={false} value={text} onChange={e => { setText(e.target.value); setNotice(''); }}/></> : <><p className="small muted">{tr("Add local programs or HTTP MCP servers. Connected tools can read or change the resources you give them access to. Enable tools in chat when you want the model to use them.")}</p><NativeMcpEditor text={mcp} onChange={value => { setMcp(value); setNotice(''); }}/><details><summary className="small">{tr("Configuration example")}</summary><pre className="native-example">{'{\n  "files": {\n    "command": "npx",\n    "args": ["-y", "@modelcontextprotocol/server-filesystem", "/your/folder"],\n    "disabled": false\n  }\n}'}</pre><p className="xs muted">{tr("Saved credentials are masked. Keep the mask to preserve an existing value; type a new value to replace it.")}</p></details></>)}
++  {tr(tab === 'fields' ? <><input className="st-input" type="search" aria-label={tr("Search native parameters")} placeholder={tr("Search parameters…")} value={query} onChange={e => setQuery(e.target.value)}/>{tr(['Responses', 'GPU & memory', 'Serving', 'Image reading', 'Tools', 'Recovery'].map(group => rows.some(f => f.group === group) ? <section className="native-settings-group" key={group}><h3 className="h4">{tr(group)}</h3>{tr(rows.filter(f => f.group === group).map(f => <label className="native-setting-row" key={f.id}><span><strong>{tr(f.label)}</strong>{tr(f.supported === false ? <small>{tr("Requires a newer Strata installation.")}</small> : f.hint ? <small>{tr(f.hint)}</small> : null)}</span><NativeFieldInput field={f} value={values[f.id]} onChange={v => change(f.id, v)}/></label>))}</section> : null))}<section className="native-settings-group"><h3 className="h4">{tr("Sampling")}</h3>{tr([['temperature', 'Temperature'], ['top_p', 'Top-p'], ['top_k', 'Top-k'], ['min_p', 'Min-p'], ['top_n_sigma', 'Top-n-sigma'], ['repetition_penalty', 'Repetition penalty'], ['presence_penalty', 'Presence penalty'], ['frequency_penalty', 'Frequency penalty'], ['penalty_last_n', 'Penalty window'], ['seed', 'Seed']].map(([id, label]) => <label className="native-setting-row" key={id}><span><strong>{tr(label)}</strong></span><DecimalInput ariaLabel={tr("Native {0}", [label])} value={values.sampling?.[id] ?? null} onChange={n => { const sampling = { ...values.sampling }; if (n === null) delete sampling[id]; else sampling[id] = n; change('sampling', sampling); }}/></label>))}</section></> : tab === 'json' ? <><p className="small muted">{tr("Engine arguments and STRATA environment flags are editable here. Program paths and network access remain managed by the host.")}</p><textarea className="st-input native-json" aria-label={tr("Native configuration JSON")} spellCheck={false} value={text} onChange={e => { setText(e.target.value); setNotice(''); }}/></> : <><p className="small muted">{tr("Add local programs or HTTP MCP servers. Connected tools can read or change the resources you give them access to. Enable tools in chat when you want the model to use them.")}</p><NativeMcpEditor text={mcp} onChange={value => { setMcp(value); setNotice(''); }}/><details><summary className="small">{tr("Configuration example")}</summary><pre className="native-example">{'{\n  "files": {\n    "command": "npx",\n    "args": ["-y", "@modelcontextprotocol/server-filesystem", "/your/folder"],\n    "disabled": false\n  }\n}'}</pre><p className="xs muted">{tr("Saved credentials are masked. Keep the mask to preserve an existing value; type a new value to replace it.")}</p></details></>)}
+   <div className="native-settings-actions"><Btn disabled={pending || !original || !dirty} variant="primary" onClick={() => void save()}>{tr(pending ? 'Saving…' : 'Save settings')}</Btn><Btn disabled={pending} onClick={() => { const saved = JSON.parse(original || '{"values":{},"mcp":{}}'); setValues(saved.values); setText(JSON.stringify(saved.values, null, 2)); setMcp(JSON.stringify(saved.mcp, null, 2)); setError(''); }}>{tr("Restore saved")}</Btn></div>{tr(notice ? <p role="status" className="small">{tr(notice)}</p> : null)}{tr(error ? <ErrorNotice message={error} onRetry={() => setRevision(value => value + 1)}/> : null)}
+  </details>;
+ }
+diff --git a/apps/host/tests/agent-shape.test.mjs b/apps/host/tests/agent-shape.test.mjs
+index efa904d..ef981e0 100644
+--- a/apps/host/tests/agent-shape.test.mjs
++++ b/apps/host/tests/agent-shape.test.mjs
+@@ -17,6 +17,9 @@ const skip = !HARNESS || !resolveHarness({ env: process.env }).ok ? 'STRATA_HARN
+ 
+ test('only the Expert settings that differ from their defaults are sent; the thinking budget only while thinking is on', () => {
+   assert.equal(samplingFromExpert({}), null);
++  assert.equal(samplingFromExpert({ 'sample.topNSigma': -1 }), null);
++  assert.deepEqual(samplingFromExpert({ 'sample.topNSigma': 1.75 }), { top_n_sigma: 1.75 });
++  assert.deepEqual(samplingFromExpert({ 'sample.topNSigma': 0 }), { top_n_sigma: 0 });
+   assert.equal(samplingFromExpert({ 'sample.temp': 0.6, 'sample.topP': 0.95, 'sample.topK': 40, 'sample.repeat': 1.05, 'sample.seed': -1, 'sample.speedProjection': true, 'sample.maxTokens': 0 }), null, 'all defaults: nothing');
+   assert.deepEqual(samplingFromExpert({ 'sample.temp': 0.2, 'sample.topK': 10, 'sample.seed': 7, 'sample.maxTokens': 500, 'sample.speedProjection': false }),
+     { temperature: 0.2, top_k: 10, seed: 7, max_tokens: 500, experimental_speed_projection: false });
+diff --git a/apps/host/tests/native-settings.test.mjs b/apps/host/tests/native-settings.test.mjs
+index d835983..be61dae 100644
+--- a/apps/host/tests/native-settings.test.mjs
++++ b/apps/host/tests/native-settings.test.mjs
+@@ -2,6 +2,13 @@ import test from 'node:test';
+ import assert from 'node:assert/strict';
+ import {validateNativeSettings,validateMcpServers,publicMcpServers,publicNativeEnv,restoreNativeEnv} from '../server/native-settings.mjs';
+ import {validateChatImages} from '../server/chat-images.mjs';
++test('top-n-sigma accepts fractional and disabled values, not booleans or overflow', () => {
++ for (const top_n_sigma of [-1, 0, 1.75]) {
++  const config = { sampling: { top_n_sigma } };
++  assert.deepEqual(validateNativeSettings(config), config);
++ }
++ for (const top_n_sigma of [true, NaN, 1e60]) assert.throws(() => validateNativeSettings({ sampling: { top_n_sigma } }));
++});
+ test('native settings reject invalid ranges and unmanaged network arguments',()=>{
+  assert.deepEqual(validateNativeSettings({parallel:2,layer_split:'16,32',reasoning_budget_tokens:null,sampling:{temperature:.7}}),{parallel:2,layer_split:'16,32',reasoning_budget_tokens:null,sampling:{temperature:.7}});
+  for(const value of [{parallel:0},{parallel:1.2},{layer_split:'32,16'},{layer_split:'48'},{exe:'/tmp/program'},{args:['--host','0.0.0.0']},{env:{HOME:'/tmp'}},{sampling:{top_p:2}},{anthropic_thinking:'always'}])assert.throws(()=>validateNativeSettings(value));
+diff --git a/apps/host/tests/run-config-check.test.mjs b/apps/host/tests/run-config-check.test.mjs
+index 5cd00c8..b6e9afc 100644
+--- a/apps/host/tests/run-config-check.test.mjs
++++ b/apps/host/tests/run-config-check.test.mjs
+@@ -10,7 +10,7 @@ const good = `{
+   "exe": "/opt/strata/strata",
+   "args": ["--native", "/m/a.gguf", "--max-context", "65536"],
+   "env": {"STRATA_PCIE_FRAC_DEFAULT": "old"},
+-  "sampling": {"temperature": 0.7, "repeat_penalty": 1.1},
++  "sampling": {"temperature": 0.7, "top_n_sigma": 1.75, "repeat_penalty": 1.1},
+   "parallel": 2,
+   "aliases": "chat, coding",
+   "gpu": [0, 1],
+diff --git a/docs/DETAILS.md b/docs/DETAILS.md
+index 43538dd..ddba728 100644
+--- a/docs/DETAILS.md
++++ b/docs/DETAILS.md
+@@ -496,6 +496,14 @@ applies at the next start. Network, key, MCP and program keys are not editable t
+   `top_k` keeps at most 64 candidates. Penalties (`presence_penalty`, `frequency_penalty`, `repetition_penalty`,
+   `penalty_last_n`; llama.cpp's `repeat_penalty` and `repeat_last_n` work too) apply to every token the speculative check
+   verifies, as if decoded one at a time, and make a request 1-11% slower because more drafts are rejected.
++- **Top-n-sigma** works like llama.cpp's filter. Send `"top_n_sigma": 1.5` in a request or set
++  `"sampling": {"top_n_sigma": 1.5}` in the run config. After bias and penalties, it keeps scores at least
++  `max − 1.5 × σ` in this example. The population standard deviation σ uses the whole vocabulary, skipping
++  scores already masked with `-inf`. Then the usual `top_k` limit and other filters apply. Smaller positive
++  values keep fewer choices. Zero or less disables it (default `-1`); greedy picks do not change.
++  On the engine command line use `--top-n-sigma 1.5` or `--top-nsigma 1.5` with sampling enabled
++  (for example, `--seed 42 --temperature 0.8` on `strata generate`). In the web chat, leave the field blank
++  to inherit the server default, or enter `0` to override it.
+ - Sampling defaults, in order of precedence: the request, the web page's shared Chat settings, the config's `sampling` block,
+   then the model card. Without a block, thinking requests get temperature 1.0, top_p 0.95, top_k 20, and non-thinking
+   requests get 0.7, 0.8, 20 with presence_penalty 1.5 (Qwen3.6-35B-A3B uses presence_penalty 1.5 in both). Greedy is only for
+diff --git a/include/strata/core/coupled_draft.hpp b/include/strata/core/coupled_draft.hpp
+index 0b5ada2..fba8c02 100644
+--- a/include/strata/core/coupled_draft.hpp
++++ b/include/strata/core/coupled_draft.hpp
+@@ -1,7 +1,7 @@
+ // include/strata/core/coupled_draft.hpp - COUPLED DRAFT SAMPLING (STRATA_SPEC_COUPLED=1, off by default).
+ //
+ // Under sampling the verify window samples row t of a window at position pos0 as Philox(seed, pos0 + t) over the
+-// sampler chain (penalties -> top_k -> top_p -> min_p -> temperature -> inverse-CDF pick; verify.cpp run(),
++// sampler chain (penalties -> top_n_sigma -> top_k -> top_p -> min_p -> temperature -> inverse-CDF pick; verify.cpp run(),
+ // sampler.cu), and a draft is kept only when it EQUALS that row's pick.  The output is therefore a function of the
+ // seed alone, whatever the drafts are: drafts only decide how many tokens a window yields.
+ //
+diff --git a/include/strata/core/spec_prob.hpp b/include/strata/core/spec_prob.hpp
+index ab45e55..ddfd1b3 100644
+--- a/include/strata/core/spec_prob.hpp
++++ b/include/strata/core/spec_prob.hpp
+@@ -6,7 +6,7 @@
+ // throws away what the draft head knows: its whole distribution q.  Here the draft layer SAMPLES its draft d from q
+ // (its own Philox stream) and the verifier accepts d with probability min(1, p(d) / q(d)); on a reject it samples the
+ // replacement from the residual norm(max(0, p - q)).  The output token of every row is then distributed exactly as
+-// p, the target's chain (penalties -> top_k -> top_p -> min_p -> temperature), whatever q is.
++// p, the target's chain (penalties -> top_n_sigma -> top_k -> top_p -> min_p -> temperature), whatever q is.
+ //
+ //   p   the TARGET'S distribution at the row: the list the sampler really samples from, after penalties, top_k,
+ //       top_p, min_p and temperature, renormalised.  At most 64 entries (kSelMax).  NOT the raw softmax: using it
+diff --git a/include/strata/dsv41/sampler.hpp b/include/strata/dsv41/sampler.hpp
+index edfbde8..6fd96ab 100644
+--- a/include/strata/dsv41/sampler.hpp
++++ b/include/strata/dsv41/sampler.hpp
+@@ -2,7 +2,7 @@
+ // Ported into Strata (third_party/project-maya/NOTICE.md, LICENSE); changes are in the git history of this file.
+ // include/strata/kernels/sampler.hpp - the sampler chain, host-callable (P2.S2).
+ //
+-//     penalties -> top_k -> top_p -> min_p -> temperature -> pick
++//     penalties -> top_n_sigma -> top_k -> top_p -> min_p -> temperature -> pick
+ //
+ // llama.cpp's default chain (issue #53): ONE penalties stage, first, and temperature AFTER the truncation filters;
+ // top_p cuts before min_p.  `src/kernels/cuda/sampler.cu` has the details and `sampler_parity` pins them.
+@@ -35,6 +35,7 @@ struct SamplerParams {
+     // fed so far, oldest first - its prompt, then each token it wrote.  Glm5Model::pick_tokens hands each pick the last
+     // penalty_last_n of them (a verify window's row t: these, then the window's drafts 1..t).  nullptr = none
+     const std::vector<int32_t>* host_history = nullptr;
++    float top_n_sigma = -1.0f;   // <= 0 disables; keep logits >= max - N * population standard deviation
+ };
+ 
+ // logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.
+diff --git a/include/strata/kernels/sampler.hpp b/include/strata/kernels/sampler.hpp
+index a3121ba..4f021c8 100644
+--- a/include/strata/kernels/sampler.hpp
++++ b/include/strata/kernels/sampler.hpp
+@@ -1,6 +1,6 @@
+ // include/strata/kernels/sampler.hpp - the sampler chain, host-callable (P2.S2).
+ //
+-//     penalties -> top_k -> top_p -> min_p -> temperature -> pick
++//     penalties -> top_n_sigma -> top_k -> top_p -> min_p -> temperature -> pick
+ //
+ // llama.cpp's default chain (issue #53): ONE penalties stage, first, and temperature AFTER the truncation filters;
+ // top_p cuts before min_p.  `src/kernels/cuda/sampler.cu` has the details and `sampler_parity` pins them.
+@@ -27,6 +27,7 @@ struct SamplerParams {
+     bool greedy = false;
+     const float* logit_bias = nullptr; // optional device array [n_vocab], added BEFORE penalties/filters; -inf bans
+     bool gumbel = false;         // STRATA_SPEC_GUMBEL=1: Gumbel-max pick keyed by (seed, counter, token id) - see sampler.cu
++    float top_n_sigma = -1.0f;   // <= 0 disables; keep logits >= max - N * population standard deviation
+ };
+ 
+ // logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.
+diff --git a/include/strata/kernels/top_n_sigma.cuh b/include/strata/kernels/top_n_sigma.cuh
+new file mode 100644
+index 0000000..678e0a3
+--- /dev/null
++++ b/include/strata/kernels/top_n_sigma.cuh
+@@ -0,0 +1,30 @@
++#pragma once
++
++#include "strata/kernels/top_n_sigma.hpp"
++#include <cuda_runtime.h>
++
++namespace strata::top_n_sigma {
++
++// All sampling blocks have a whole number of 32-lane warps. Each warp reduces the same
++// partials so every lane gets the same cutoff. Finish reading before reusing shared storage.
++struct BlockSum {
++    template<class T>
++    __device__ __forceinline__ T operator()(T x) const {
++        __shared__ T partial[32];
++        const int lane = threadIdx.x & 31;
++        for (int d = 16; d; d >>= 1) x += __shfl_down_sync(0xffffffffu, x, d);
++        if (!lane) partial[threadIdx.x >> 5] = x;
++        __syncthreads();
++        x = lane < (int) (blockDim.x >> 5) ? partial[lane] : T(0);
++        __syncthreads();
++        for (int d = 16; d; d >>= 1) x += __shfl_down_sync(0xffffffffu, x, d);
++        return __shfl_sync(0xffffffffu, x, 0);
++    }
++};
++
++template<class Score>
++__device__ __forceinline__ float block_width(float n, int size, Score score) {
++    return width(n, size, threadIdx.x, blockDim.x, score, BlockSum{});
++}
++
++}  // namespace strata::top_n_sigma
+diff --git a/include/strata/kernels/top_n_sigma.hpp b/include/strata/kernels/top_n_sigma.hpp
+new file mode 100644
+index 0000000..d4965f8
+--- /dev/null
++++ b/include/strata/kernels/top_n_sigma.hpp
+@@ -0,0 +1,67 @@
++// Top-n-sigma, as in llama.cpp's llama_sampler_top_n_sigma_apply.
++#pragma once
++
++#include <cmath>
++#include <cstdlib>
++
++#if defined(__CUDACC__) || defined(__HIPCC__)
++#define STRATA_SIGMA_HD __host__ __device__
++#else
++#define STRATA_SIGMA_HD
++#endif
++
++namespace strata::top_n_sigma {
++
++// Both llama.cpp spellings take a finite float. Do not treat a malformed argument as "off".
++inline bool parse(const char* arg, float& n) {
++    char* end = nullptr;
++    n = std::strtof(arg, &end);
++    return end != arg && *end == '\0' && std::isfinite(n);
++}
++
++// N times the population standard deviation of the ENTIRE row after bias and penalties.
++// Each worker reads its slice twice; sum broadcasts a row-wide sum (identity on the CPU).
++// Use centered differences, not E[x^2] - E[x]^2, and don't count masked tokens as zeros.
++template<class Score, class Sum>
++STRATA_SIGMA_HD inline float width(float n, int size, int first, int stride, Score score, Sum sum) {
++    if (n <= 0.0f || size <= 1) return INFINITY;
++    float total = 0.0f;
++    int count = 0;
++    for (int i = first; i < size; i += stride) {
++        const float x = score(i);
++        if (x == -INFINITY) continue;
++        total += x;
++        ++count;
++    }
++    count = sum(count);
++    if (count == 0) return INFINITY;
++    const float mean = sum(total) / count;
++    float squares = 0.0f;
++    for (int i = first; i < size; i += stride) {
++        const float x = score(i);
++        if (x == -INFINITY) continue;
++        const float d = x - mean;
++        squares = fmaf(d, d, squares);
++    }
++    return n * sqrtf(sum(squares) / count);
++}
++
++// Masking x < max - N*sigma before top_k is equivalent to trimming this sorted prefix
++// before top_p. The maximum is already first, equality survives, and no logits are mutated.
++STRATA_SIGMA_HD inline int keep(const float* scores, int k, float span, const int* ids = nullptr) {
++    if (k <= 1) return k;
++    const float cutoff = scores[ids ? ids[0] : 0] - span;
++    while (k > 1 && scores[ids ? ids[k - 1] : k - 1] < cutoff) --k;
++    return k;
++}
++
++// Qwen3.6's host sampler sorts token IDs, not the logits.
++STRATA_SIGMA_HD inline int keep_indexed(const float* logits, int size, const int* ids, int k, float n) {
++    if (n <= 0.0f || k <= 1) return k;
++    const float span = width(n, size, 0, 1, [=](int i) { return logits[i]; }, [](auto x) { return x; });
++    return keep(logits, k, span, ids);
++}
++
++}  // namespace strata::top_n_sigma
++
++#undef STRATA_SIGMA_HD
+diff --git a/serve/runconfig.py b/serve/runconfig.py
+index 3448db0..10bde22 100644
+--- a/serve/runconfig.py
++++ b/serve/runconfig.py
+@@ -25,6 +25,8 @@ EDITABLE = [
+     ("sampling.top_p", ("sampling", "0<x<=1"), "Default top_p for requests that send none"),
+     ("sampling.top_k", ("sampling", "1..64"), "Default top_k for requests that send none (1-64)"),
+     ("sampling.min_p", ("sampling", "0<=x<=1"), "Default min_p for requests that send none"),
++    ("sampling.top_n_sigma", ("sampling", "float32"),
++     "Keep tokens within this many standard deviations of the best score before top-k (0 or less: off)"),
+     ("reasoning_budget_tokens", "int>=0", "Cap the thinking of every request at this many tokens (0 or empty: no cap)"),
+     ("fit_max_tokens", "bool", "Shorten a max_tokens that does not fit the context (on by default); off: answer 400 like llama.cpp"),
+     ("anthropic_thinking", ("enum", ["model", "on_request"]),
+@@ -75,6 +77,11 @@ def view(cfg: dict, path: str | Path) -> dict:
+             "note": "Saved to the run config; used from the next start of the model."}
+ 
+ 
++def finite_float32(v):
++    # The wire format is decimal, but the engine reads a float. Reject NaN, infinities and overflow.
++    return isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) <= float.fromhex("0x1.fffffep+127")
++
++
+ def _number(key, v, whole=False, lo=0.0, hi=None, lo_open=False):
+     if isinstance(v, bool) or not isinstance(v, (int, float)) or (whole and v != int(v)) or \
+             (v <= lo if lo_open else v < lo) or (hi is not None and v > hi):
+@@ -114,6 +121,10 @@ def check(key: str, v, cfg: dict):
+     if k == "arg":
+         return _number(key, v, whole=True)
+     rule = kind[1]                                     # a sampling key: the server's own rules
++    if rule == "float32":
++        if not finite_float32(v):
++            raise ValueError(f"{key}: expected a finite number")
++        return float(v)
+     if rule == "num>=0":
+         return float(_number(key, v))
+     if rule == "0<x<=1":
+diff --git a/serve/server.py b/serve/server.py
+index ce5a87b..3568bf6 100644
+--- a/serve/server.py
++++ b/serve/server.py
+@@ -1413,6 +1413,9 @@ class StrataEngine:
+         if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
+             # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
+             keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
++        ns = sampling.get("top_n_sigma")
++        if runconfig.finite_float32(ns):  # an explicit 0 or negative value turns off an engine default
++            keys += f" top_n_sigma={float(ns)!r}"
+         mp = sampling.get("min_p")
+         if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
+             keys += f" min_p={float(mp)!r}"
+@@ -6961,7 +6964,7 @@ def make_handler(svc: Service):
+             defaults = {**model_card_sampling(svc.model_arch, True), **svc.sampling_defaults, **svc.shared}
+             names = {"repetition_penalty": "repeat_penalty", "penalty_last_n": "repeat_last_n"}
+             params = {names.get(k, k): v for k, v in defaults.items()
+-                      if k in ("temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty",
++                      if k in ("temperature", "top_p", "top_k", "min_p", "top_n_sigma", "seed", "repetition_penalty",
+                                "presence_penalty", "frequency_penalty", "penalty_last_n")}
+             params["n_predict"] = svc.shared.get("max_tokens", -1)
+             props = {"default_generation_settings": {"n_ctx": svc.reported_ctx(), "params": params},
+@@ -7764,8 +7767,8 @@ def origins_of(value, key: str, wildcard: bool) -> list[str]:
+     return out
+ 
+ 
+-SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "top_p", "top_k", "seed", "max_tokens",
+-               "experimental_speed_projection")
++SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "top_p", "top_k", "top_n_sigma",
++               "seed", "max_tokens", "experimental_speed_projection")
+ 
+ 
+ def clean_shared_defaults(d) -> dict:
+@@ -7792,6 +7795,10 @@ def clean_shared_defaults(d) -> dict:
+             if not number or value != int(value) or not 1 <= value <= 64:
+                 raise ValueError("top_k: an integer 1..64")
+             value = int(value)
++        elif key == "top_n_sigma":
++            if not runconfig.finite_float32(value):
++                raise ValueError("top_n_sigma: expected a finite number")
++            value = float(value)
+         elif key in ("seed", "max_tokens"):
+             if not number or value != int(value) or value <= 0:
+                 raise ValueError(f"{key}: a positive integer")
+@@ -7913,7 +7920,7 @@ def apply_saved_tuning(cfg: dict, *, say=None) -> dict:
+ 
+ def sampling_defaults_from_config(cfg: dict) -> dict:
+     """The run config's optional `sampling` block: defaults for the sampling fields a request leaves out, so
+-    a plain client gets configured sampling instead of greedy.  Supported: temperature, top_p, top_k, min_p,
++    a plain client gets configured sampling instead of greedy.  Supported: temperature, top_p, top_k, min_p, top_n_sigma,
+     presence_penalty, repetition_penalty (also written repeat_penalty), frequency_penalty, penalty_last_n (also
+     repeat_last_n), seed.  The request's own fields
+     always win - an explicit temperature=0 still means greedy, a field set to null falls back to the default.
+@@ -7939,6 +7946,10 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
+             if not number or not 0 < value <= 1:
+                 raise SystemExit(f"[strata] config sampling.top_p={value!r}: expected 0 < top_p <= 1")
+             out[key] = float(value)
++        elif key == "top_n_sigma":
++            if not runconfig.finite_float32(value):
++                raise SystemExit(f"[strata] config sampling.top_n_sigma={value!r}: expected a finite number")
++            out[key] = float(value)
+         elif key == "min_p":
+             if not number or not 0 <= value <= 1:
+                 raise SystemExit(f"[strata] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
+@@ -8029,7 +8040,7 @@ def check_request_sampling(req) -> None:
+     """A request's sampling field of the wrong JSON type ("temperature": "0.7", "top_k": 40.0, "seed": true) is a 400
+     that names the field, as the same value is through POST /settings or the run config.  Unchecked, the value
+     replaced the configured default in run()'s merge and sampling_keys dropped it, so the reply was greedy.  Only
+-    types are checked: a number (int or float, never bool) for temperature, top_p, min_p and the three penalties; an
++    types are checked: a number (int or float, never bool) for temperature, top_p, min_p, top_n_sigma and penalties; an
+     integer (never bool or float) for top_k, penalty_last_n and seed.  Ranges behave as before (a temperature <= 0 is
+     greedy, top_k 0 or above 64 is clamped, a seed <= 0 is unset), and an absent or null field is not checked."""
+     if isinstance(req, dict):      # #1819: llama.cpp's names; the OpenAI-style field wins when both are sent
+@@ -8038,9 +8049,9 @@ def check_request_sampling(req) -> None:
+         rl = req.get("repeat_last_n")
+         if req.get("penalty_last_n") is None and isinstance(rl, int) and not isinstance(rl, bool) and rl > 0:
+             req["penalty_last_n"] = rl      # 0 and -1 (off / the whole context) keep the engine's default window
+-    for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
+-                         ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
+-                         ("penalty_last_n", True), ("seed", True)):
++    for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("top_n_sigma", False),
++                         ("presence_penalty", False), ("frequency_penalty", False), ("repetition_penalty", False),
++                         ("top_k", True), ("penalty_last_n", True), ("seed", True)):
+         value = (req or {}).get(key)
+         if value is None:
+             continue
+@@ -8059,6 +8070,8 @@ def check_request_sampling(req) -> None:
+             req[key] = value = num
+         if isinstance(value, bool) or not isinstance(value, int if integer else (int, float)):
+             raise ValueError(f"{key}: {'an integer' if integer else 'a number'}")
++        if key == "top_n_sigma" and not runconfig.finite_float32(value):
++            raise ValueError("top_n_sigma: expected a finite number")
+ 
+ 
+ # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
+diff --git a/serve/test_model_card_sampling.py b/serve/test_model_card_sampling.py
+index ee49150..b44192f 100644
+--- a/serve/test_model_card_sampling.py
++++ b/serve/test_model_card_sampling.py
+@@ -99,6 +99,20 @@ class ModelCardSampling(unittest.TestCase):
+         self.svc.shared = {}
+         self.assertNotIn("temperature", self.keys())     # a config that asks for greedy gets it
+ 
++    def test_top_n_sigma_precedence(self):
++        from serve.server import clean_shared_defaults, sampling_defaults_from_config
++        self.assertNotIn("top_n_sigma", self.keys())
++        self.svc.sampling_defaults = sampling_defaults_from_config({"sampling": {"top_n_sigma": 2.5}})
++        self.assertIn("top_n_sigma=2.5", self.keys())
++        self.svc.shared = clean_shared_defaults({"top_n_sigma": 1.5})
++        self.assertIn("top_n_sigma=1.5", self.keys(top_n_sigma=None))
++        self.assertIn("top_n_sigma=0.75", self.keys(top_n_sigma="0.75"))
++        self.assertIn("top_n_sigma=0.0", self.keys(top_n_sigma=0))
++        self.assertIn("top_n_sigma=-1.0", self.keys(top_n_sigma=-1))
++        with urllib.request.urlopen(self.base + "/props", timeout=10) as resp:
++            params = json.load(resp)["default_generation_settings"]["params"]
++        self.assertEqual(params["top_n_sigma"], 1.5)
++
+     def test_no_family_no_defaults(self):
+         self.svc.model_arch = None
+         self.assertEqual(self.keys(), "")
+diff --git a/serve/test_request_hardening.py b/serve/test_request_hardening.py
+index 37eb849..c9d469f 100644
+--- a/serve/test_request_hardening.py
++++ b/serve/test_request_hardening.py
+@@ -100,6 +100,9 @@ class Hardening(unittest.TestCase):
+         for path, body, field in (
+                 ("/v1/chat/completions", {**chat, "temperature": "abc"}, "temperature"),
+                 ("/v1/chat/completions", {**chat, "top_k": 40.0}, "top_k"),
++                ("/v1/chat/completions", {**chat, "top_n_sigma": True}, "top_n_sigma"),
++                ("/v1/messages", {**chat, "top_n_sigma": "abc"}, "top_n_sigma"),
++                ("/v1/responses", {**responses, "top_n_sigma": 1e50}, "top_n_sigma"),
+                 ("/v1/chat/completions", {**chat, "seed": "x7"}, "seed"),
+                 ("/v1/messages", {**chat, "top_k": [40]}, "top_k"),
+                 ("/v1/messages", {**chat, "repetition_penalty": {"a": 1}}, "repetition_penalty"),
+@@ -130,6 +133,20 @@ class Hardening(unittest.TestCase):
+                                                        "max_tokens": 8, "temperature": "0.7", "top_k": "40"})
+         self.assertEqual(code, 200, out)
+ 
++    def test_top_n_sigma_must_fit_an_engine_float(self):
++        from serve import runconfig
++        from serve.server import clean_shared_defaults, sampling_defaults_from_config
++        for v in (True, "oops", float("nan"), float("inf"), 1e50):
++            with self.assertRaisesRegex(SystemExit, "top_n_sigma"):
++                sampling_defaults_from_config({"sampling": {"top_n_sigma": v}})
++            with self.assertRaisesRegex(ValueError, "top_n_sigma"):
++                clean_shared_defaults({"top_n_sigma": v})
++            with self.assertRaisesRegex(ValueError, "top_n_sigma"):
++                runconfig.apply({}, {"sampling.top_n_sigma": v})
++        for v in (-1, 0, 2.25):
++            cfg, _ = runconfig.apply({}, {"sampling.top_n_sigma": v})
++            self.assertEqual(sampling_defaults_from_config(cfg), {"top_n_sigma": v})
++
+     def test_llama_cpp_names_for_the_repetition_penalty(self):
+         """#1819: repeat_penalty / repeat_last_n are repetition_penalty / penalty_last_n; the OpenAI-style name wins."""
+         from serve.server import SAMPLING_ALIASES, check_request_sampling, sampling_defaults_from_config
+diff --git a/serve/test_web_sampling.py b/serve/test_web_sampling.py
+index b502ace..46ef0d2 100644
+--- a/serve/test_web_sampling.py
++++ b/serve/test_web_sampling.py
+@@ -62,6 +62,14 @@ class WebSampling(unittest.TestCase):
+         body, _ = self.sampling(temperature=0.6, top_p=0.9)
+         self.assertEqual(body["temperature"], 0.6)
+ 
++    def test_sigma_alone_does_not_override_model_card_fields(self):
++        for value in ("0", "1.75"):
++            body, shared = self.sampling(top_n_sigma=value)
++            self.assertEqual(body, {"top_n_sigma": float(value)})
++            self.assertEqual(shared["top_n_sigma"], float(value))
++        self.assertEqual(self.sampling(top_n_sigma="")[0], {})
++        self.assertEqual(self.sampling(top_n_sigma="1", temperature=0)[0], {"temperature": 0})
++
+     def test_zero_is_greedy(self):
+         body, shared = self.sampling(temperature=0)
+         self.assertEqual(body, {"temperature": 0})
+diff --git a/serve/web/app.js b/serve/web/app.js
+index ac84f85..073264a 100644
+--- a/serve/web/app.js
++++ b/serve/web/app.js
+@@ -573,7 +573,7 @@ function markdown(text) {
+ // fields: the server picks the card's set for the request's thinking state (thinking 1.0 / 0.95 / 20, not thinking
+ // 0.7 / 0.8 / 20 with a presence penalty). Before 0.1.45 the page sent 0.6 itself; a stored 0.6 with the other two
+ // values untouched counts as "not set" too.
+-const DEFAULTS = {thinking: "high", temperature: 1.0, top_p: 0.95, top_k: 20, max: "", seed: "", show: true, esp: true, mcp: true};
++const DEFAULTS = {thinking: "high", temperature: 1.0, top_p: 0.95, top_k: 20, top_n_sigma: "", max: "", seed: "", show: true, esp: true, mcp: true};
+ const OLD_DEFAULT_TEMPERATURE = 0.6;
+ function samplingUntouched(s) {
+   const t = +s.temperature;
+@@ -814,6 +814,7 @@ async function send() {
+   } else if (!samplingUntouched(settings)) {
+     Object.assign(body, {temperature: +settings.temperature, top_p: +settings.top_p, top_k: +settings.top_k});
+   }
++  if (settings.temperature > 0 && settings.top_n_sigma) body.top_n_sigma = +settings.top_n_sigma;
+   if (settings.seed) body.seed = +settings.seed;
+   if (settings.max) body.max_tokens = +settings.max;
+   if (projectionLoaded()) body.experimental_speed_projection = !!settings.esp;
+@@ -1012,6 +1013,7 @@ function openDrawer(open) {
+ function loadDrawer(s = settings) {
+   for (const b of $("s-thinking").children) b.setAttribute("aria-checked", String(b.dataset.v === s.thinking));
+   $("s-temp").value = s.temperature; $("s-topp").value = s.top_p; $("s-topk").value = s.top_k;
++  $("s-sigma").value = s.top_n_sigma ?? "";
+   $("s-max").value = s.max; $("s-seed").value = s.seed;
+   $("s-show").setAttribute("aria-checked", String(!!s.show));
+   $("s-esp").setAttribute("aria-checked", String(s.esp !== false));
+@@ -1033,6 +1035,7 @@ function sharedDefaults(s) {
+   const d = {reasoning_effort: s.thinking};
+   if (!(+s.temperature > 0)) d.temperature = 0;
+   else if (!samplingUntouched(s)) Object.assign(d, {temperature: +s.temperature, top_p: +s.top_p, top_k: +s.top_k});
++  if (s.temperature > 0 && s.top_n_sigma) d.top_n_sigma = +s.top_n_sigma;
+   if (s.seed) d.seed = +s.seed;
+   if (s.max) d.max_tokens = +s.max;
+   if (projectionLoaded()) d.experimental_speed_projection = s.esp !== false;
+@@ -1060,7 +1063,7 @@ function outputs() {
+   $("o-topk").textContent = $("s-topk").value;
+   const sel = [...$("s-thinking").children].find((b) => b.getAttribute("aria-checked") === "true");
+   $("o-thinking").textContent = sel ? {none: "answers right away", low: "short", medium: "medium", high: "thorough (default)"}[sel.dataset.v] : "";
+-  for (const id of ["s-topp", "s-topk"]) $(id).disabled = t === 0;
++  for (const id of ["s-topp", "s-topk", "s-sigma"]) $(id).disabled = t === 0;
+ }
+ for (const b of $("s-thinking").children) b.onclick = () => { for (const x of $("s-thinking").children) x.setAttribute("aria-checked", String(x === b)); outputs(); };
+ for (const id of ["s-temp", "s-topp", "s-topk"]) $(id).oninput = outputs;
+@@ -1072,7 +1075,8 @@ $("s-reset").onclick = () => loadDrawer(DEFAULTS);
+ $("s-apply").onclick = async () => {
+   const sel = [...$("s-thinking").children].find((b) => b.getAttribute("aria-checked") === "true");
+   settings = {thinking: sel ? sel.dataset.v : "high", temperature: +$("s-temp").value, top_p: +$("s-topp").value,
+-              top_k: +$("s-topk").value, max: $("s-max").value.trim(), seed: $("s-seed").value.trim(),
++              top_k: +$("s-topk").value, top_n_sigma: $("s-sigma").value.trim(),
++              max: $("s-max").value.trim(), seed: $("s-seed").value.trim(),
+               show: $("s-show").getAttribute("aria-checked") === "true",
+               esp: $("s-esp").getAttribute("aria-checked") === "true",
+               mcp: $("s-mcp").getAttribute("aria-checked") === "true"};
+diff --git a/serve/web/index.html b/serve/web/index.html
+index 0c7847f..caa637f 100644
+--- a/serve/web/index.html
++++ b/serve/web/index.html
+@@ -235,6 +235,11 @@
+       <label class="st-label" for="s-topk">Top-k <output id="o-topk"></output></label>
+       <input class="st-slider" type="range" id="s-topk" min="1" max="64" step="1">
+     </div>
++    <div class="st-field">
++      <label class="st-label" for="s-sigma">Top-n-sigma <output>0 = off</output></label>
++      <input class="st-input" id="s-sigma" type="number" step="any" placeholder="Server default">
++      <span class="muted small">Keep tokens within this many standard deviations of the best score.</span>
++    </div>
+     <div class="st-field">
+       <label class="st-label" for="s-max">Max tokens <output>empty = until done</output></label>
+       <input class="st-input" id="s-max" type="number" min="1" step="1" placeholder="Until done">
+diff --git a/src/dsv41/ds4_main.cpp b/src/dsv41/ds4_main.cpp
+index 57950f6..e90df11 100644
+--- a/src/dsv41/ds4_main.cpp
++++ b/src/dsv41/ds4_main.cpp
+@@ -22,6 +22,7 @@
+ #include "ds4_os.hpp"
+ #include "ds4_packinfo.hpp"
+ #include "ds4_slotmeta.hpp"
++#include "strata/kernels/top_n_sigma.hpp"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -88,6 +89,7 @@ void usage() {
+                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
+                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark on|off|none|auto] [--dspark-block N] [--dspark-conf F] [--experts N|auto]\n"
+                  "           [--vision on|off] [--mmap-experts on|off|auto]\n"
++                 "           [--temperature F] [--seed N] [--top-n-sigma F (alias --top-nsigma, <= 0 off)]\n"
+                  "           (--ids I,J,... [--images FILE] [--n N] [--dump-logits FILE] | --serve\n"
+                  "           | --encode-image FILE.rgb --size WxH --dump-image OUT\n"
+                  "           | --pack-info)\n");
+@@ -165,14 +167,14 @@ float dspark_cum_default() {
+ // confidence holds (at most `room` - 1 of them), verified together; else a plain step.  `out` gets the tokens that follow
+ // tok (the accepted drafts, then the trunk's next), the last of them the next round's tok.
+ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, float temperature, float top_p, int top_k,
+-           float min_p, unsigned long long seed, unsigned long long& counter, std::vector<int>& out, int& offered,
+-           int& accepted, std::string& err, float cum_min = -1.0f) {
++           float min_p, float top_n_sigma, unsigned long long seed, unsigned long long& counter, std::vector<int>& out,
++           int& offered, int& accepted, std::string& err, float cum_min = -1.0f) {
+     out.clear();
+     offered = accepted = 0;
+     if (spec && room > 1 && m.draft_block() > 0) {
+         std::vector<int> drafts;
+         std::vector<float> conf;
+-        if (!m.draft(tok, drafts, conf, err, temperature, top_p, top_k, min_p, seed, counter)) return false;
++        if (!m.draft(tok, drafts, conf, err, temperature, top_p, top_k, min_p, seed, counter, top_n_sigma)) return false;
+         g_round_conf = conf;
+         g_round_nd = (int) drafts.size();
+         int keep = 0;
+@@ -184,7 +186,7 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min,
+         if (keep > 0) {
+             drafts.resize((size_t) keep);
+             int acc = 0, next = -1;
+-            if (!m.verify(tok, drafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err)) return false;
++            if (!m.verify(tok, drafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err, top_n_sigma)) return false;
+             if (g_round_log != nullptr) {   // DS4_ROUND_LOG: tag, drafts offered, accepted, the confidences
+                 std::fprintf(g_round_log, "%s\t%d\t%d", g_round_tag.c_str(), keep, acc);
+                 for (int i = 0; i < keep; ++i) std::fprintf(g_round_log, "\t%.4f", g_round_conf[(size_t) i]);
+@@ -199,13 +201,13 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min,
+         }
+     }
+     if (!m.step(tok, true, err)) return false;
+-    out.push_back(m.sample(temperature, top_p, top_k, min_p, seed, counter++));
++    out.push_back(m.sample(temperature, top_p, top_k, min_p, seed, counter++, top_n_sigma));
+     return true;
+ }
+ 
+ struct Req {
+     long long max_new = 0;
+-    float temperature = 0.0f, top_p = 1.0f, min_p = 0.0f;
++    float temperature = 0.0f, top_p = 1.0f, min_p = 0.0f, top_n_sigma = -1.0f;
+     int top_k = 64;
+     unsigned long long seed = 0;
+     int spec = -1;          // spec=0|1: this request drafts or not (-1: as the engine was started)
+@@ -306,6 +308,7 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
+         else if (k == "top_p") r.top_p = std::strtof(v.c_str(), nullptr);
+         else if (k == "top_k") r.top_k = std::atoi(v.c_str());
+         else if (k == "min_p") r.min_p = std::strtof(v.c_str(), nullptr);
++        else if (k == "top_n_sigma") r.top_n_sigma = std::strtof(v.c_str(), nullptr);
+         else if (k == "seed") r.seed = std::strtoull(v.c_str(), nullptr, 10);
+         else if (k == "spec") r.spec = std::atoi(v.c_str()) != 0;
+         else if (k == "dspark_conf") r.conf = std::strtof(v.c_str(), nullptr);
+@@ -315,7 +318,8 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
+     return !r.ids.empty() && (!geni || !r.file.empty());
+ }
+ 
+-int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float conf_min, const std::string& pack) {
++int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float conf_min, const std::string& pack,
++          float top_n_sigma) {
+     std::vector<int> eos = parse_ids(eos_list);
+     for (const std::string& l : m.info_lines()) std::printf("%s\n", l.c_str());
+     std::printf("READY %lld stop\n", (long long) m.max_context());
+@@ -653,6 +657,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
+         }
+         in.stop.store(false);
+         Req r;
++        r.top_n_sigma = top_n_sigma;
+         if (!parse_gen(line, r, geni)) {
+             std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
+             std::fflush(stdout);
+@@ -839,7 +844,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
+         const long long limit = r.max_new > 0 ? r.max_new : m.max_context() - (long long) r.ids.size();
+         long long d_off = 0, d_acc = 0;
+         bool cool = false;
+-        int tok = m.sample(r.temperature, r.top_p, r.top_k, r.min_p, r.seed, counter++);
++        int tok = m.sample(r.temperature, r.top_p, r.top_k, r.min_p, r.seed, counter++, r.top_n_sigma);
+         std::vector<int> got;
+         // STAT for the Monitor every 8 tokens and at the end, over this answer so far: the GLM engine's keys (speed, the
+         // VRAM hit, promotions a token) and DeepSeek's own - experts a token on the CPU lane, MB a token the storage
+@@ -896,8 +901,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
+                 // (a request's spec / dspark_conf keys over the engine's: the speed calibration measures both ways)
+                 const bool try_spec = (r.spec < 0 ? spec : r.spec != 0) && !cool;
+                 if (!round(m, tok, room, try_spec, r.conf >= 0 ? r.conf : conf_min, r.temperature, r.top_p, r.top_k,
+-                           r.min_p, r.seed, counter, got,
+-                           off, acc, err, r.cum)) {
++                           r.min_p, r.top_n_sigma, r.seed, counter, got, off, acc, err, r.cum)) {
+                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
+                     finish = "cancel";
+                     break;
+@@ -1159,7 +1163,7 @@ int spec_eval(strata::ds4::Model& m, const std::string& ids_path, int n, int win
+         bool stop = false;
+         while (emitted < n && !stop) {
+             int off = 0, acc = 0;
+-            if (!round(m, tok, n - emitted, spec, conf_min, 0.0f, 1.0f, 1, 0.0f, 1, counter, got, off, acc, err)) {
++            if (!round(m, tok, n - emitted, spec, conf_min, 0.0f, 1.0f, 1, 0.0f, -1.0f, 1, counter, got, off, acc, err)) {
+                 std::fprintf(stderr, "strata-dsv41: %s\n", err.c_str());
+                 return 1;
+             }
+@@ -1191,6 +1195,7 @@ int main(int argc, char** argv) {
+     int n = 0, window = 0;   // (0: the model's feed unit - a whole prompt on the chunked path; 16 for the scoring runs)
+     bool spec = true;
+     float temp = 0.0f;   // the CLI's sampling (0: greedy)
++    float top_n_sigma = -1.0f;
+     unsigned long long cli_seed = 1;
+     bool serve_mode = false;
+     bool pack_info_mode = false;
+@@ -1248,6 +1253,12 @@ int main(int argc, char** argv) {
+             enc_h = v.find('x') != std::string::npos ? std::atoi(v.c_str() + v.find('x') + 1) : 0;
+         }
+         else if (a == "--temperature") temp = (float) std::atof(val("--temperature").c_str());
++        else if (a == "--top-n-sigma" || a == "--top-nsigma") {
++            if (!strata::top_n_sigma::parse(val(a.c_str()).c_str(), top_n_sigma)) {
++                std::fprintf(stderr, "--top-n-sigma requires a finite number\n");
++                return 2;
++            }
++        }
+         else if (a == "--seed") cli_seed = std::strtoull(val("--seed").c_str(), nullptr, 10);
+         else if (a == "--verbose" || a == "-v") {
+             o.verbose = true;
+@@ -1298,7 +1309,7 @@ int main(int argc, char** argv) {
+     }
+     if (!o.vision_only) std::fprintf(stderr, "%s", m.describe().c_str());
+     if (const char* idle = std::getenv("DS4_TEST_IDLE_MS")) std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(idle)));   // (tests: a person typing)
+-    if (serve_mode) return serve(m, eos, spec, o.dspark_conf, o.pack);
++    if (serve_mode) return serve(m, eos, spec, o.dspark_conf, o.pack, top_n_sigma);
+     const int window_given = window;
+     if (window == 0) window = 16;   // (the scoring / profiling runs; the plain run below takes the model's feed unit)
+     if (!prof_ids.empty()) return profile_run(m, prof_ids, window);
+@@ -1391,7 +1402,7 @@ int main(int argc, char** argv) {
+     long long d_off = 0, d_acc = 0, rounds = 0;
+     bool cool = false;
+     if (n > 0) {
+-        int tok = m.sample(temp, 1.0f, temp > 0 ? 64 : 1, 0.0f, cli_seed, counter++);
++        int tok = m.sample(temp, 1.0f, temp > 0 ? 64 : 1, 0.0f, cli_seed, counter++, top_n_sigma);
+         std::vector<int> got;
+         for (;;) {
+             out.push_back(tok);
+@@ -1407,7 +1418,7 @@ int main(int argc, char** argv) {
+                 int off = 0, acc = 0;
+                 const bool try_spec = spec && !cool;
+                 if (!round(m, tok, n - (int) out.size(), try_spec, o.dspark_conf, temp, 1.0f, temp > 0 ? 64 : 1, 0.0f,
+-                           cli_seed, counter, got, off, acc, err)) {
++                           top_n_sigma, cli_seed, counter, got, off, acc, err)) {
+                     std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
+                     return 1;
+                 }
+diff --git a/src/dsv41/ds4_model.cu b/src/dsv41/ds4_model.cu
+index 5f5ffc7..ad93049 100644
+--- a/src/dsv41/ds4_model.cu
++++ b/src/dsv41/ds4_model.cu
+@@ -905,7 +905,7 @@ struct Model::Impl {
+     strata::dsv41k::SpecList* d_specq = nullptr;
+     std::vector<strata::dsv41k::SpecList> h_specq = std::vector<strata::dsv41k::SpecList>(kWin);
+     bool drafts_q = false;
+-    float dq_temp = 0.0f, dq_top_p = 1.0f, dq_min_p = 0.0f;
++    float dq_temp = 0.0f, dq_top_p = 1.0f, dq_min_p = 0.0f, dq_top_n_sigma = -1.0f;
+     int dq_top_k = 0;
+     uint64_t dq_seed = 0, dq_counter = 0;
+     // (tests) DS4_DSPARK_SAMPLE=1: a sampled request's drafts drawn from the drafter's distribution through the
+@@ -6681,13 +6681,14 @@ struct Model::Impl {
+     }
+ 
+     bool draft(int y, std::vector<int>& out, std::vector<float>& conf, std::string& err, float temperature, float top_p,
+-               int top_k, float min_p, uint64_t seed, uint64_t counter) {
++               int top_k, float min_p, uint64_t seed, uint64_t counter, float top_n_sigma) {
+         const double t0 = now_ms();
+         drafts_q = temperature > 0.0f && sample_drafts;
+         dq_temp = temperature;
+         dq_top_p = top_p;
+         dq_top_k = top_k;
+         dq_min_p = min_p;
++        dq_top_n_sigma = top_n_sigma;
+         dq_seed = seed;
+         dq_counter = counter;
+         const bool ok = draft_(y, out, conf, err);
+@@ -6804,6 +6805,7 @@ struct Model::Impl {
+                 sp.top_p = dq_top_p;
+                 sp.top_k = dq_top_k;
+                 sp.min_p = dq_min_p;
++                sp.top_n_sigma = dq_top_n_sigma;
+                 sp.seed = dq_seed;
+             }
+             for (int i = 0; i < T; ++i) {   // the markov bias of the token before, then that position's draft
+@@ -6848,7 +6850,7 @@ struct Model::Impl {
+     }
+ 
+     int sample_row(int row, float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter,
+-                   const float* bias) {
++                   const float* bias, float top_n_sigma) {
+         Dev& d = devs[(size_t) head_dev];
+         cudaSetDevice(d.id);
+         strata::dsv41k::SamplerParams sp;
+@@ -6857,6 +6859,7 @@ struct Model::Impl {
+         sp.top_p = top_p;
+         sp.top_k = top_k;
+         sp.min_p = min_p;
++        sp.top_n_sigma = top_n_sigma;
+         sp.seed = seed;
+         sp.counter = counter;
+         sp.logit_bias = bias;
+@@ -6869,11 +6872,11 @@ struct Model::Impl {
+ 
+     // [y, drafts] at positions pos ..: the trunk's verdict, its next token, and the state back to what it kept.
+     // Greedy: the drafts the trunk's argmax agrees with.  Sampled: the speculative-sampling rule over the request's own
+-    // chain (top_k, top_p, min_p, temperature): draft d stands with probability min(1, p(d) / q(d)), q the distribution
++    // chain (top_n_sigma, top_k, top_p, min_p, temperature): draft d stands with probability min(1, p(d) / q(d)), q the distribution
+     // it was drawn from (the drafter's argmax: a point at d, so p(d)), a rejected one is replaced by a draw from the
+     // residual max(0, p - q) - so each kept token is distributed as the trunk's own draw.
+     bool verify(int y, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
+-                uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err) {
++                uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err, float top_n_sigma) {
+         const int n = (int) std::min<size_t>(drafts.size(), (size_t) kWin - 1);
+         const int T = n + 1, V = g.vocab;
+         const int64_t p0 = pos;
+@@ -6904,7 +6907,7 @@ struct Model::Impl {
+             // request's chain - the top_k / top_p / min_p cut included (the drafter's argmax can lie outside it: p(d) 0,
+             // never kept); past the first rejection the rows do not count
+             const bool own = drafts_q && dq_temp == temperature && dq_top_p == top_p && dq_top_k == top_k &&
+-                             dq_min_p == min_p && dq_seed == seed && dq_counter == counter;
++                             dq_min_p == min_p && dq_top_n_sigma == top_n_sigma && dq_seed == seed && dq_counter == counter;
+             if (!own) {   // the drafter's argmax: q a point at each draft
+                 for (int i = 0; i < n; ++i) {
+                     h_specq[(size_t) i].n = 1;
+@@ -6922,13 +6925,15 @@ struct Model::Impl {
+             sp.top_p = top_p;
+             sp.top_k = top_k;
+             sp.min_p = min_p;
++            sp.top_n_sigma = top_n_sigma;
+             sp.seed = seed;
+             sp.counter = counter;
+             strata::dsv41k::sample_verify(hd.logits, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st);
+             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
+             CK(cudaStreamSynchronize(hd.st));
+             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
+-            next = m < n ? h_idx[m] : sample_row(n, temperature, top_p, top_k, min_p, seed, counter + (uint64_t) n, nullptr);
++            next = m < n ? h_idx[m] : sample_row(n, temperature, top_p, top_k, min_p, seed,
++                                                  counter + (uint64_t) n, nullptr, top_n_sigma);
+         }
+         drafts_q = false;
+         rollback(p0, T, m + 1);
+@@ -9231,7 +9236,7 @@ struct Model::Impl {
+         return true;
+     }
+ 
+-    int sample(float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter) {
++    int sample(float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter, float top_n_sigma) {
+         Dev& d = devs[(size_t) head_dev];
+         cudaSetDevice(d.id);
+         strata::dsv41k::SamplerParams sp;
+@@ -9240,6 +9245,7 @@ struct Model::Impl {
+         sp.top_p = top_p;
+         sp.top_k = top_k;
+         sp.min_p = min_p;
++        sp.top_n_sigma = top_n_sigma;
+         sp.seed = seed;
+         sp.counter = counter;
+         strata::dsv41k::sample_tokens(d.logits + (size_t) std::max(0, n_logits - 1) * g.vocab, 1, g.vocab, nullptr, 0,
+@@ -9354,8 +9360,8 @@ int Model::feed_unit() const { return p_->chunk > 0 ? std::max(p_->chunk, (int)
+ void Model::set_progress(std::function<void(int64_t)> f) { p_->progress = std::move(f); }
+ void Model::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
+ bool Model::cancelled() const { return p_->halted; }
+-int Model::sample(float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {
+-    return p_->sample(t, tp, tk, mp, seed, counter);
++int Model::sample(float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter, float top_n_sigma) {
++    return p_->sample(t, tp, tk, mp, seed, counter, top_n_sigma);
+ }
+ bool Model::logits(std::vector<float>& out) { return p_->logits(out); }
+ int Model::image_token() const { return p_->img_tok; }
+@@ -9369,12 +9375,12 @@ void Model::set_images(std::vector<Image> images) {
+ }
+ int Model::draft_block() const { return p_->g.n_mtp > 0 ? p_->g.d_block : 0; }
+ bool Model::draft(int y, std::vector<int>& d, std::vector<float>& c, std::string& err, float t, float tp, int tk,
+-                  float mp, uint64_t seed, uint64_t counter) {
+-    return p_->draft(y, d, c, err, t, tp, tk, mp, seed, counter);
++                  float mp, uint64_t seed, uint64_t counter, float top_n_sigma) {
++    return p_->draft(y, d, c, err, t, tp, tk, mp, seed, counter, top_n_sigma);
+ }
+ bool Model::verify(int y, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter,
+-                   int& accepted, int& next, std::string& err) {
+-    return p_->verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err);
++                   int& accepted, int& next, std::string& err, float top_n_sigma) {
++    return p_->verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err, top_n_sigma);
+ }
+ int64_t Model::pos() const { return p_->pos; }
+ int64_t Model::max_context() const { return p_->o.max_context; }
+diff --git a/src/dsv41/ds4_model.hpp b/src/dsv41/ds4_model.hpp
+index 9cac562..1344a5f 100644
+--- a/src/dsv41/ds4_model.hpp
++++ b/src/dsv41/ds4_model.hpp
+@@ -117,7 +117,8 @@ public:
+     /// feed(n - 1), checkpoint(slot), feed(1)
+     bool feed_mark(const int* tokens, int n, int logits_rows, int slot, std::string& err);
+     /// The next token from the last feed's last logit row (greedy when temperature <= 0).
+-    int sample(float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter);
++    int sample(float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter,
++               float top_n_sigma = -1.0f);
+     /// The last feed's logit rows on the host (rows x vocab floats).
+     bool logits(std::vector<float>& out);
+ 
+@@ -125,14 +126,15 @@ public:
+     /// (y: the token at pos(), not fed yet) with their confidences, and the verification of [y, drafts]: how many of the
+     /// drafts stand and the token after them (the state then holds y and the accepted drafts).  The drafts are the
+     /// drafter's argmax; a sampled request passes its chain (the same temperature / top_p / top_k / min_p / seed /
+-    /// counter as its verify()) so that with DS4_DSPARK_SAMPLE=1 they are drawn from the drafter's distribution, as
++    /// counter / top_n_sigma as its verify()) so that with DS4_DSPARK_SAMPLE=1 they are drawn from the drafter's distribution, as
+     /// DeepSeek's reference does.  verify() keeps a draft d with probability min(1, p(d) / q(d)) over the request's
+     /// chain - the speculative-sampling rule, so every token is still distributed as the model's own draw.
+     int draft_block() const;
+     bool draft(int y, std::vector<int>& drafts, std::vector<float>& conf, std::string& err, float temperature = 0.0f,
+-               float top_p = 1.0f, int top_k = 0, float min_p = 0.0f, uint64_t seed = 0, uint64_t counter = 0);
++               float top_p = 1.0f, int top_k = 0, float min_p = 0.0f, uint64_t seed = 0, uint64_t counter = 0,
++               float top_n_sigma = -1.0f);
+     bool verify(int y, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
+-                uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err);
++                uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err, float top_n_sigma = -1.0f);
+ 
+     /// Tokens a feed call takes at a time to use the chunked prompt path (all of a prompt: its chunks run as a
+     /// pipeline; 16 without it).
+diff --git a/src/dsv41/vendor/sampler.cu b/src/dsv41/vendor/sampler.cu
+index b406df5..580d594 100644
+--- a/src/dsv41/vendor/sampler.cu
++++ b/src/dsv41/vendor/sampler.cu
+@@ -2,7 +2,7 @@
+ // Ported into Strata (third_party/project-maya/NOTICE.md, LICENSE); changes are in the git history of this file.
+ // src/kernels/cuda/sampler.cu - P2.S2: the sampler chain, in llama.cpp's order.
+ //
+-//     penalties -> top_k -> top_p -> min_p -> temperature -> pick
++//     penalties -> top_n_sigma -> top_k -> top_p -> min_p -> temperature -> pick
+ //
+ // THE ORDER IS THE WHOLE CONTENT OF THIS FILE.  llama.cpp builds its chain by walking `params.samplers`, whose
+ // default is { PENALTIES, DRY, TOP_N_SIGMA, TOP_K, TYPICAL_P, TOP_P, MIN_P, XTC, TEMPERATURE } (`common/common.h`
+@@ -16,6 +16,7 @@
+ // `sampler_kernel` runs the sampled chain as `top_k` block-argmax rounds followed by the top_p / temperature /
+ // draw chain (its header says why the selection must be parallel and why the tie rule keeps the semantics).
+ #include "strata/dsv41/sampler.hpp"
++#include "strata/kernels/top_n_sigma.cuh"
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -400,6 +401,11 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
+         __syncthreads();
+     }
+ 
++    if (p.top_n_sigma > 0.0f && k > 1) {
++        const float span = top_n_sigma::block_width(p.top_n_sigma, n_vocab, score);
++        k = top_n_sigma::keep(sel_logit, k, span);
++    }
++
+     // ---- top_p over the top_k list (penalised logits, descending as the selection produced them), then min_p,
+     // then temperature and one Philox draw - llama.cpp's order (issue #53).  Every thread computes the same chain
+     // redundantly over `sel_*` - the arithmetic is the serial kernel's, instruction for instruction - so they
+diff --git a/src/kernels/cuda/sampler.cu b/src/kernels/cuda/sampler.cu
+index b9e0431..61a3310 100644
+--- a/src/kernels/cuda/sampler.cu
++++ b/src/kernels/cuda/sampler.cu
+@@ -1,6 +1,6 @@
+ // src/kernels/cuda/sampler.cu - P2.S2: the sampler chain, in llama.cpp's order.
+ //
+-//     penalties -> top_k -> top_p -> min_p -> temperature -> pick
++//     penalties -> top_n_sigma -> top_k -> top_p -> min_p -> temperature -> pick
+ //
+ // THE ORDER IS THE WHOLE CONTENT OF THIS FILE.  llama.cpp builds its chain by walking `params.samplers`, whose
+ // default is { PENALTIES, DRY, TOP_N_SIGMA, TOP_K, TYPICAL_P, TOP_P, MIN_P, XTC, TEMPERATURE } (`common/common.h`
+@@ -20,6 +20,7 @@
+ //   - `sampler_kernel` (`STRATA_OLD_SAMPLER=1`), the kernel of engine 0.1.20, kept as the reference.
+ // The two new ones share `sampled_tail_warp` (top_p / min_p / temperature / draw on one warp).
+ #include "strata/kernels/sampler.hpp"
++#include "strata/kernels/top_n_sigma.cuh"
+ #include "strata/core/coupled_draft.hpp"
+ #include "strata/core/spec_prob.hpp"
+ #include "strata/core/emulate.hpp"
+@@ -380,6 +381,13 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
+         __syncthreads();
+     }
+ 
++    if (p.top_n_sigma > 0.0f && k > 1) {
++        const float span = top_n_sigma::block_width(p.top_n_sigma, n_vocab, [&](int v) {
++            return apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
++        });
++        k = top_n_sigma::keep(sel_logit, k, span);
++    }
++
+     // ---- top_p over the top_k list (penalised logits, descending as the selection produced them), then min_p,
+     // then temperature and one Philox draw - llama.cpp's order (issue #53).  Every thread computes the same chain
+     // redundantly over `sel_*` - the arithmetic is the serial kernel's, instruction for instruction - so they
+@@ -551,16 +559,9 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
+     }
+ }
+ 
+-/// **THE ONE-BLOCK SAMPLED PATH: `sampler_kernel` WITHOUT THE `taken` SWEEP.**  Round i's candidates are the logits
+-/// strictly AFTER round i-1's pick in the selection order, `s < prev_v || (s == prev_v && v > prev_i)`, which is
+-/// exactly the set `taken` left: the picks so far are the first i of the order, so what comes after the last one is
+-/// what has not been picked.  The round is then the same block argmax with the same tie rule, so the list is the
+-/// same list in the same order.  An empty round leaves (-inf, id 0) as before, and every round after it is empty
+-/// in both versions (nothing after -inf beats -inf).  O(k x n_vocab) per row instead of O(k^2 x n_vocab), then warp
+-/// 0 runs the tail.  `STRATA_SAMPLER_ONE_BLOCK=1`, and the fallback when the split path cannot run.
+-__global__ void __launch_bounds__(1024)
+-sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history,
+-                         int history_len, const SamplerParams p, int* __restrict__ out) {
++// The one-block selector and the split path's optional full-row reduction must read identical scores.
++__device__ __forceinline__ auto row_scores(const float* logits, int n_vocab, const int* history, int history_len,
++                                           const SamplerParams& p) {
+     const int t = blockIdx.x;
+     const float* l = logits + (size_t) t * n_vocab;
+ 
+@@ -583,12 +584,36 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
+                 atomicOr(&penal_bits[hrow[i] >> 5], 1u << (hrow[i] & 31));
+         __syncthreads();
+     }
+-    auto hit_count = [&](int v) -> int {
+-        if (!use_bits || !(penal_bits[v >> 5] & (1u << (v & 31)))) return 0;
+-        return history_count(hrow, hlen, v);
++    return [=, &p](int v) {
++        const int hits = use_bits && (penal_bits[v >> 5] & (1u << (v & 31))) ? history_count(hrow, hlen, v) : 0;
++        return apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hits, p);
+     };
++}
+ 
+-    const int k = sampled_k(p.top_k, n_vocab);
++// The split lists alone cannot recover sigma. Store one span per row after the candidate lists,
++// on the same stream. No logit copies, host synchronization or extra launch when disabled.
++__global__ void __launch_bounds__(1024)
++sampler_sigma_kernel(const float* logits, int n_vocab, const int* history, int history_len, SamplerParams p,
++                     float* spans) {
++    auto score = row_scores(logits, n_vocab, history, history_len, p);
++    const float span = top_n_sigma::block_width(p.top_n_sigma, n_vocab, score);
++    if (threadIdx.x == 0) spans[blockIdx.x] = span;
++}
++
++/// **THE ONE-BLOCK SAMPLED PATH: `sampler_kernel` WITHOUT THE `taken` SWEEP.**  Round i's candidates are the logits
++/// strictly AFTER round i-1's pick in the selection order, `s < prev_v || (s == prev_v && v > prev_i)`, which is
++/// exactly the set `taken` left: the picks so far are the first i of the order, so what comes after the last one is
++/// what has not been picked.  The round is then the same block argmax with the same tie rule, so the list is the
++/// same list in the same order.  An empty round leaves (-inf, id 0) as before, and every round after it is empty
++/// in both versions (nothing after -inf beats -inf).  O(k x n_vocab) per row instead of O(k^2 x n_vocab), then warp
++/// 0 runs the tail.  `STRATA_SAMPLER_ONE_BLOCK=1`, and the fallback when the split path cannot run.
++__global__ void __launch_bounds__(1024)
++sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history,
++                         int history_len, const SamplerParams p, int* __restrict__ out) {
++    const int t = blockIdx.x;
++    auto score = row_scores(logits, n_vocab, history, history_len, p);
++
++    int k = sampled_k(p.top_k, n_vocab);
+     __shared__ int sel_ids[kSelMax];
+     __shared__ float sel_logit[kSelMax];
+     __shared__ double ex[kSelMax];
+@@ -601,7 +626,7 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
+         float bv = __int_as_float(0xff800000);   // -inf
+         int best = n_vocab;
+         for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
+-            const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
++            const float s = score(v);
+             if ((s < prev_v || (s == prev_v && v > prev_i)) && s > bv) { bv = s; best = v; }
+         }
+         for (int off = 16; off > 0; off >>= 1) {
+@@ -627,6 +652,10 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
+         prev_v = sel_logit[i];
+         prev_i = sel_ids[i];
+     }
++    if (p.top_n_sigma > 0.0f && k > 1) {
++        const float span = top_n_sigma::block_width(p.top_n_sigma, n_vocab, score);
++        k = top_n_sigma::keep(sel_logit, k, span);
++    }
+     if (warp != 0) return;
+     sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
+ }
+@@ -774,11 +803,17 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
+     }
+ }
+ 
++// The last k-list of each row has the same layout in the plain and speculative samplers.
++__device__ __forceinline__ int sigma_prefix(const float* sorted, int k, const float* spans) {
++    if (!spans) return k;
++    return top_n_sigma::keep(sorted, k, spans[blockIdx.x]);
++}
++
+ /// **SPLIT STAGE 2: ONE WARP PER ROW MERGES THE BLOCK LISTS, THEN RUNS THE TAIL.**  The row's lists (at most 64 x
+ /// 64 entries, 32 KB) are copied to shared memory, merged into the row's top_k list, and `sampled_tail_warp` picks.
+ __global__ void __launch_bounds__(32)
+ sampler_split_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vocab, const SamplerParams p, int k,
+-                           int* __restrict__ out) {
++                           const float* spans, int* __restrict__ out) {
+     const int t = blockIdx.x;
+     const int lane = (int) threadIdx.x;
+     __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
+@@ -792,6 +827,7 @@ sampler_split_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vo
+         if (lane == 0) { sel_ids[i] = id < n_vocab ? id : 0; sel_logit[i] = v; }
+     });
+     __syncwarp();
++    k = sigma_prefix(sel_logit, k, spans);
+     sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
+ }
+ 
+@@ -821,10 +857,10 @@ __global__ void coupled_stage_kernel(const SamplerParams* __restrict__ mp, const
+ /// subset has no logit here.  Each distinct token is penalised once: the entry whose `atomicOr` sets its bit does it.
+ __global__ void coupled_penalize_kernel(float* __restrict__ logits, int nv, const int* __restrict__ id_to_sub,
+                                         int id_vocab, const SamplerParams* __restrict__ dp, const int* __restrict__ ring,
+-                                        int cap, int j) {
++                                        int cap, int j, float* span) {
+     const SamplerParams p = *dp;
+     const int h = strata::core::coupled_hist_len(p.penalty_last_n, cap);
+-    if (h <= 0) return;
++    if (h <= 0 && !(p.top_n_sigma > 0.0f)) return;
+     const int* hrow = ring + strata::core::coupled_hist_start(cap, j, h);
+     extern __shared__ unsigned int seen[];
+     const int words = (nv + 31) / 32;
+@@ -839,6 +875,12 @@ __global__ void coupled_penalize_kernel(float* __restrict__ logits, int nv, cons
+         if (atomicOr(&seen[s >> 5], bit) & bit) continue;
+         logits[s] = apply_penalties(logits[s], history_count(hrow, h, v), p);
+     }
++    // The draft distribution has its own vocabulary, penalties and sigma, even with no history.
++    if (p.top_n_sigma > 0.0f) {
++        __syncthreads();
++        const float w = top_n_sigma::block_width(p.top_n_sigma, nv, [&](int v) { return logits[v]; });
++        if (threadIdx.x == 0) *span = w;
++    }
+ }
+ 
+ /// The merge of `sampler_split_merge_kernel` (lists of `kpart` entries, the request's top_k taken from them), then
+@@ -852,7 +894,7 @@ coupled_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int kp
+     const int lane = (int) threadIdx.x;
+     SamplerParams p = *dp;
+     p.counter = strata::core::coupled_draft_counter((int64_t) step_rec[0]);
+-    const int k = sampled_k(p.top_k, nv);    // <= kpart: the first k of a union lie in the first k of each list
++    int k = sampled_k(p.top_k, nv);    // <= kpart: the first k of a union lie in the first k of each list
+     __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
+     __shared__ int sel_ids[kSelMax];
+     __shared__ float sel_logit[kSelMax];
+@@ -865,6 +907,7 @@ coupled_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int kp
+         if (lane == 0) { sel_ids[i] = id < nv ? id : 0; sel_logit[i] = v; }
+     });
+     __syncwarp();
++    if (p.top_n_sigma > 0.0f) k = sigma_prefix(sel_logit, k, (const float*) (cand + n_blocks * kpart));
+     if (p.greedy || p.temperature <= 0.0f) {   // never launched for greedy requests; the argmax, defensively
+         if (lane == 0) { pick[0] = sel_ids[0]; prob[0] = 1.0f; }
+     } else {
+@@ -947,7 +990,7 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int
+     const int lane = (int) threadIdx.x;
+     SamplerParams p = *dp;
+     p.temperature *= tscale;   // 1 unless STRATA_SPEC_PROB_DT: any q is valid, a sharper one may be kept more often
+-    const int k = sampled_k(p.top_k, nv);
++    int k = sampled_k(p.top_k, nv);
+     __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
+     __shared__ int sel_ids[kSelMax];
+     __shared__ float sel_logit[kSelMax];
+@@ -960,6 +1003,7 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int
+         if (lane == 0) { sel_ids[i] = id < nv ? id : 0; sel_logit[i] = v; }
+     });
+     __syncwarp();
++    if (p.top_n_sigma > 0.0f) k = sigma_prefix(sel_logit, k, (const float*) (cand + n_blocks * kpart));
+     int n_keep = 1;
+     if (p.greedy || p.temperature <= 0.0f) {   // never launched for greedy requests; the argmax as a point mass
+         if (lane == 0) { pick[0] = 0; prob[0] = 1.0f; ex[0] = 1.0; }
+@@ -1010,7 +1054,7 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int
+ __global__ void __launch_bounds__(32)
+ spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vocab, const SamplerParams p, int k, int T,
+                          const int32_t* __restrict__ dtok, const int32_t* __restrict__ qbuf, int n_q,
+-                         int* __restrict__ out) {
++                         const float* spans, int* __restrict__ out) {
+     const int t = blockIdx.x;
+     const int lane = (int) threadIdx.x;
+     __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
+@@ -1025,6 +1069,7 @@ spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_voca
+         if (lane == 0) { sel_ids[i] = id < n_vocab ? id : 0; sel_logit[i] = v; }
+     });
+     __syncwarp();
++    k = sigma_prefix(sel_logit, k, spans);
+     const int n_keep = sampled_probs_warp(sel_logit, k, p, ex);
+     const uint64_t pos = p.counter + (uint64_t) t;
+     const int d = t < T - 1 ? dtok[t] : -1;
+@@ -1166,7 +1211,7 @@ int2* split_scratch(void* stream, size_t entries) {
+     }
+     if (slot->entries >= entries) return slot->ptr;
+     if (slot->failed != 0 && entries >= slot->failed) return nullptr;
+-    constexpr size_t kCap = (size_t) kSplitMaxRows * kSplitMaxBlocks * kSelMax;
++    constexpr size_t kCap = (size_t) kSplitMaxRows * (kSplitMaxBlocks * kSelMax + 1);
+     size_t want = 2 * slot->entries < kCap ? 2 * slot->entries : kCap;
+     if (want < entries) want = entries;
+     int2* ptr = nullptr;
+@@ -1185,6 +1230,25 @@ int2* split_scratch(void* stream, size_t entries) {
+     return ptr;
+ }
+ 
++// Also reserve one slot per row for the optional float span. The list layout stays unchanged.
++int2* split_buffer(void* stream, int rows, int blocks, const SamplerParams& p) {
++    const size_t stride = (size_t) blocks * kSelMax + (p.top_n_sigma > 0.0f ? 1 : 0);
++    return split_scratch(stream, (rows > 16 ? rows : 16) * stride);
++}
++
++const float* split_parts(const float* logits, int rows, int nv, const int* history, int history_len,
++                         const SamplerParams& p, int k, int blocks, int2* scratch, cudaStream_t stream) {
++    float* spans = nullptr;
++    if (p.top_n_sigma > 0.0f && k > 1) {
++        spans = (float*) (scratch + (size_t) rows * blocks * k);
++        const unsigned bytes = p.penalty_last_n > 0 ? ((nv + 31) / 32) * sizeof(unsigned) : 0;
++        sampler_sigma_kernel<<<rows, 1024, bytes, stream>>>(logits, nv, history, history_len, p, spans);
++    }
++    sampler_split_part_kernel<<<dim3((unsigned) blocks, (unsigned) rows), kSplitWarps * 32, 0, stream>>>(
++        logits, nv, history, history_len, p, k, blocks, scratch);
++    return spans;
++}
++
+ }  // namespace
+ 
+ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream) {
+@@ -1277,13 +1341,12 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
+         if (sampled_path() == SampledPath::Split && n_blocks <= kSplitMaxBlocks && n_tokens <= kSplitMaxRows &&
+             !stream_capturing(stream))
+             // sized for 16 rows and 64 entries at least, so a verify window or a wider top_k does not regrow it
+-            scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
++            scratch = split_buffer(stream, n_tokens, n_blocks, p);
+         if (scratch != nullptr) {
+-            sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * 32, 0,
+-                                        (cudaStream_t) stream>>>(logits, n_vocab, history, history_len, p, k,
+-                                                                 n_blocks, scratch);
++            const float* spans = split_parts(logits, n_tokens, n_vocab, history, history_len, p, k, n_blocks,
++                                             scratch, (cudaStream_t) stream);
+             sampler_split_merge_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
+-                scratch, n_blocks, n_vocab, p, k, out);
++                scratch, n_blocks, n_vocab, p, k, spans, out);
+         } else {
+             sampler_one_block_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
+                 logits, n_vocab, history, history_len, p, out);
+@@ -1311,7 +1374,7 @@ void coupled_check(const char* what) {
+ 
+ size_t coupled_draft_scratch_bytes(int nv) {
+     if (nv <= 0 || coupled_blocks(nv) > kSplitMaxBlocks) return 0;
+-    return (size_t) coupled_blocks(nv) * (size_t) kSelMax * sizeof(int2);
++    return (size_t) coupled_blocks(nv) * (size_t) kSelMax * sizeof(int2) + sizeof(float);  // draft sigma span
+ }
+ 
+ void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapped_hist, SamplerParams* params,
+@@ -1331,7 +1394,7 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
+         std::exit(1);
+     }
+     coupled_penalize_kernel<<<1, 1024, (unsigned) ((nv + 31) / 32) * sizeof(unsigned), s>>>(logits, nv, id_to_sub,
+-                                                                                           id_vocab, params, ring, cap, j);
++        id_vocab, params, ring, cap, j, (float*) ((int2*) scratch + n_blocks * kpart));
+     coupled_check("coupled_penalize");
+     // the selection of the split sampler, unchanged: every 4,096-logit block's first `kpart` (the widest list,
+     // since the request's top_k is only known on the device), penalties already applied above
+@@ -1354,12 +1417,12 @@ bool sample_tokens_spec(const float* logits, int n_tokens, int n_vocab, const in
+     if (sampled_path() != SampledPath::Split || n_blocks > kSplitMaxBlocks || n_tokens > kSplitMaxRows ||
+         stream_capturing(stream))
+         return false;
+-    int2* scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
++    int2* scratch = split_buffer(stream, n_tokens, n_blocks, p);
+     if (scratch == nullptr) return false;
+-    sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * 32, 0,
+-                                (cudaStream_t) stream>>>(logits, n_vocab, history, history_len, p, k, n_blocks, scratch);
++    const float* spans = split_parts(logits, n_tokens, n_vocab, history, history_len, p, k, n_blocks,
++                                     scratch, (cudaStream_t) stream);
+     spec_verify_merge_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(scratch, n_blocks, n_vocab, p, k,
+-                                                                                    n_tokens, dtok, qbuf, n_q, out);
++                                                                                    n_tokens, dtok, qbuf, n_q, spans, out);
+     const cudaError_t e = cudaGetLastError();
+     if (e != cudaSuccess) {
+         std::fprintf(stderr, "sample_tokens_spec launch: %s\n", cudaGetErrorString(e));
+@@ -1379,7 +1442,7 @@ void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const in
+         std::exit(1);
+     }
+     coupled_penalize_kernel<<<1, 1024, (unsigned) ((nv + 31) / 32) * sizeof(unsigned), s>>>(logits, nv, id_to_sub,
+-                                                                                           id_vocab, params, ring, cap, j);
++        id_vocab, params, ring, cap, j, (float*) ((int2*) scratch + n_blocks * kpart));
+     coupled_check("spec_penalize");
+     sampler_split_part_kernel<<<dim3((unsigned) n_blocks, 1u), kSplitWarps * 32, 0, s>>>(
+         logits, nv, nullptr, 0, SamplerParams{}, kpart, n_blocks, (int2*) scratch);
+diff --git a/src/kernels/sampler_parity.cpp b/src/kernels/sampler_parity.cpp
+index 744800c..8d6e2c1 100644
+--- a/src/kernels/sampler_parity.cpp
++++ b/src/kernels/sampler_parity.cpp
+@@ -170,7 +170,7 @@ double host_gumbel_exp(uint64_t seed, uint64_t counter, uint32_t token) {
+ }
+ 
+ // The full SAMPLED chain, host side - the kernel's `sampler_kernel` in serial form, in llama.cpp's order:
+-// penalties on the raw logits during the top_k selection (ties to the lowest index), top_p's cut in double over
++// penalties, top_n_sigma over the full adjusted row, top_k (ties to the lowest index), top_p's cut in double over
+ // the top_k list, the min_p prefix cut on its survivors, the temperature, and one Philox draw at
+ // (seed, counter + row).  One penalties stage (issue #53: this reference used to repeat the kernel's second one).
+ int sampled_reference(const std::vector<float>& l, const std::vector<int>& hist,
+@@ -183,6 +183,26 @@ int sampled_reference(const std::vector<float>& l, const std::vector<int>& hist,
+     };
+     auto count = [&](int v) { int c = 0; for (int h : hist) if (h == v) ++c; return c; };
+     const int nv = (int) l.size();
++    // Independent scalar reference: compute sigma from the entire adjusted row, before top_k.
++    std::vector<float> adjusted((size_t) nv);
++    float mx = -INFINITY;
++    double mean_sum = 0.0;
++    int valid = 0;
++    for (int v = 0; v < nv; ++v) {
++        adjusted[(size_t) v] = penal(l[(size_t) v], count(v));
++        const float x = adjusted[(size_t) v];
++        if (x != -INFINITY) { mx = std::max(mx, x); mean_sum += x; ++valid; }
++    }
++    if (p.top_n_sigma > 0.0f && valid > 1) {
++        const double mean = mean_sum / valid;
++        double variance = 0.0;
++        for (float x : adjusted) if (x != -INFINITY) {
++            const double d = (double) x - mean;
++            variance += d * d;
++        }
++        const float cutoff = mx - p.top_n_sigma * (float) std::sqrt(variance / valid);
++        for (float& x : adjusted) if (x < cutoff) x = -INFINITY;
++    }
+     const int KMAX = 64;                       // 1..64 as given; 0 (off) and wider keep the widest list, 64
+     const int k = std::min(nv, (p.top_k > 0 && p.top_k < KMAX) ? p.top_k : KMAX);
+     std::vector<int> sel_ids;
+@@ -192,7 +212,7 @@ int sampled_reference(const std::vector<float>& l, const std::vector<int>& hist,
+         int best = -1; float bv = 0;
+         for (int v = 0; v < nv; ++v) {
+             if (taken[(size_t) v]) continue;
+-            const float s = penal(l[(size_t) v], count(v));
++            const float s = adjusted[(size_t) v];
+             if (best < 0 || s > bv) { best = v; bv = s; }
+         }
+         taken[(size_t) best] = 1;
+@@ -461,6 +481,8 @@ void bench_sampled() {
+     cudaStreamDestroy(s);
+ }
+ 
++#include "top_n_sigma_parity.inc"
++
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
+@@ -481,7 +503,7 @@ int main(int argc, char** argv) {
+         bench_sampled();
+         return 0;
+     }
+-    int bad = 0;
++    int bad = top_n_sigma_parity();
+     const int NV = 512, NT = 4;
+ 
+     // Request bias affects every target row, including greedy; omission leaves logits and the default pick intact.
+@@ -502,8 +524,9 @@ int main(int argc, char** argv) {
+         check(cudaMemcpy(db, bias.data(), NV * sizeof(float), cudaMemcpyHostToDevice), "bias upload");
+         std::vector<int> hist(NT * 4, 7);
+         DeviceRows raw(l, NT, hist, 4), expected(adjusted, NT, hist, 4);
+-        for (bool greedy : {true, false}) for (bool penalty : {false, true}) {
++        for (float sigma : {-1.0f, 1.0f}) for (bool greedy : {true, false}) for (bool penalty : {false, true}) {
+             strata::kernels::SamplerParams p;
++            p.top_n_sigma = sigma;
+             p.greedy = greedy; p.temperature = greedy ? 0 : 0.8f; p.seed = 71; p.top_k = 16;
+             if (penalty) { p.penalty_last_n = 4; p.penalty_freq = 3; p.penalty_repeat = 1.1f; }
+             const auto want = expected.sample(p, nullptr);
+diff --git a/src/kernels/spec_verify_parity.cpp b/src/kernels/spec_verify_parity.cpp
+index d1d6ac6..4411722 100644
+--- a/src/kernels/spec_verify_parity.cpp
++++ b/src/kernels/spec_verify_parity.cpp
+@@ -73,6 +73,20 @@ PList chain_list(const std::vector<float>& l, const std::vector<int>& hist, cons
+             if (hist[(size_t) i] >= 0 && hist[(size_t) i] < nv) ++cnt[(size_t) hist[(size_t) i]];
+         for (int v = 0; v < nv; ++v) s[(size_t) v] = penal(s[(size_t) v], cnt[(size_t) v]);
+     }
++    // llama.cpp order: compute N-sigma from the full adjusted row before top_k.
++    if (p.top_n_sigma > 0.0f) {
++        float mx = -INFINITY;
++        double sum = 0.0;
++        int count = 0;
++        for (float x : s) if (x != -INFINITY) { mx = std::max(mx, x); sum += x; ++count; }
++        if (count > 1) {
++            const double mean = sum / count;
++            double squares = 0.0;
++            for (float x : s) if (x != -INFINITY) { const double d = (double) x - mean; squares += d * d; }
++            const float cutoff = mx - p.top_n_sigma * (float) std::sqrt(squares / count);
++            for (float& x : s) if (x < cutoff) x = -INFINITY;
++        }
++    }
+     const int k = std::min(nv, (p.top_k > 0 && p.top_k < 64) ? p.top_k : 64);
+     std::vector<int> idx((size_t) nv);
+     for (int i = 0; i < nv; ++i) idx[(size_t) i] = i;
+@@ -145,6 +159,8 @@ int main(int argc, char** argv) {
+                 const float mp[] = {0.0f, 0.05f, 0.1f};
+                 const float tt[] = {0.3f, 0.7f, 1.0f, 1.5f};
+                 p.top_k = tk[g() % 5];
++                const float ns[] = {-1.0f, 0.0f, 0.35f, 1.0f, 2.0f};
++                p.top_n_sigma = ns[g() % 5];
+                 p.top_p = tp[g() % 3];
+                 p.min_p = mp[g() % 3];
+                 p.temperature = tt[g() % 4];
+@@ -185,7 +201,7 @@ int main(int argc, char** argv) {
+                         std::vector<float> lq = logits[(size_t) t];
+                         for (float& x : lq) x += 0.7f * nd(g) / 2.5f;
+                         SamplerParams q;
+-                        q.top_k = tk[g() % 5]; q.top_p = tp[g() % 3]; q.min_p = 0.0f; q.temperature = tt[g() % 4];
++                        q.top_k = tk[g() % 5]; q.top_n_sigma = ns[g() % 5]; q.top_p = tp[g() % 3]; q.min_p = 0.0f; q.temperature = tt[g() % 4];
+                         Q[(size_t) t] = chain_list(lq, {}, q);
+                         int32_t* row = qbuf.data() + (size_t) t * strata::core::kSpecQStride;
+                         float* prow = (float*) (row + strata::core::kSpecQEntries);
+@@ -232,8 +248,8 @@ int main(int argc, char** argv) {
+                     ++rows;
+                     if (out[t] != want) {
+                         if (++bad <= 10)
+-                            std::printf("MISMATCH nv %d T %d row %d: kernel %d host %d (draft %d, n_q %d, top_k %d top_p %.2f min_p %.2f temp %.1f%s)\n",
+-                                        nv, T, t, out[t], want, t < T - 1 ? dtok[(size_t) t] : -1, n_q, p.top_k, p.top_p, p.min_p,
++                            std::printf("MISMATCH nv %d T %d row %d: kernel %d host %d (draft %d, n_q %d, top_n_sigma %.2f top_k %d top_p %.2f min_p %.2f temp %.1f%s)\n",
++                                        nv, T, t, out[t], want, t < T - 1 ? dtok[(size_t) t] : -1, n_q, p.top_n_sigma, p.top_k, p.top_p, p.min_p,
+                                         p.temperature, pen ? " penalties" : "");
+                     }
+                 }
+diff --git a/src/kernels/top_n_sigma_parity.inc b/src/kernels/top_n_sigma_parity.inc
+new file mode 100644
+index 0000000..a6a935f
+--- /dev/null
++++ b/src/kernels/top_n_sigma_parity.inc
+@@ -0,0 +1,28 @@
++// Shared by the CUDA/HIP and SYCL parity tests. The expected survivors below are analytical, not
++// computed by the production sigma helper. The existing reference draws from exactly that prefix.
++int top_n_sigma_parity() {
++    constexpr int rows = 48, nv = 4097; // two split blocks; only four unmasked logits
++    int bad = 0;
++    for (float n : {0.0f, 1.0f}) for (float top_p : {1.0f, 0.65f}) {
++        strata::kernels::SamplerParams p;
++        p.top_k = 3; p.top_p = top_p; p.top_n_sigma = n; p.seed = 123; p.temperature = 1.25f;
++        p.penalty_last_n = 1; p.penalty_present = 2.0f;
++        std::vector<int> hist, want;
++        std::vector<float> logits;
++        for (int t = 0; t < rows; ++t) {
++            // Four finite entries amid 4,093 masked values exercise the whole-row population statistic.
++            // The penalty changes 0 to -2 in row 1; sigma must be measured after that adjustment.
++            // Filtering precedes top_k=3 and top_p=.65; disabled n=0 leaves the ordinary chain intact.
++            std::vector<float> row(nv, -INFINITY);
++            row[0] = 3; row[nv - 1] = 2; row[1] = 1; row[2] = t % 3 == 2 ? 1 : 0;
++            const int last = t % 3 == 1 ? 0 : -1;
++            hist.push_back(nv - 1); // outside the penalty window
++            hist.push_back(last);
++            logits.insert(logits.end(), row.begin(), row.end());
++            want.push_back(sampled_reference(row, {last}, p, t));
++        }
++        bad += run(n > 0 ? "top_n_sigma before top_k / top_p" : "top_n_sigma=0 (off)",
++                   logits, rows, p, want, hist, 2);
++    }
++    return bad;
++}
+diff --git a/src/program/generate.cpp b/src/program/generate.cpp
+index 60629a6..754efe3 100644
+--- a/src/program/generate.cpp
++++ b/src/program/generate.cpp
+@@ -52,6 +52,7 @@
+ #include "strata/kernels/iq_kernels.hpp"
+ #include "strata/kernels/s2_expert_grouped.hpp"
+ #include "strata/kernels/sampler.hpp"
++#include "strata/kernels/top_n_sigma.hpp"
+ #include "strata/kernels/verify_kernels.hpp"
+ #include "strata/kernels/elementwise.hpp"
+ #include "strata/kernels/shared_expert.hpp"
+@@ -425,6 +426,7 @@ struct Options {
+     uint64_t seed = 0;
+     int top_k = 20;
+     float top_p = 0.95f;
++    float top_n_sigma = -1.0f;
+     float temperature = 1.0f;
+     std::string dump_logits;          // one line of logits per generated position
+     int64_t logits_stride = 1;        // storage selection; all prompt tokens remain conditioned
+@@ -882,7 +884,9 @@ void usage() {
+                  "                       YaRN's knobs; defaults: -1 (auto: 1 for yarn), 1, 32, 1\n"
+                  "  --greedy             argmax (the default)\n"
+                  "  --seed S             enable sampling with this Philox seed\n"
+-                 "  --top-k N --top-p F --temperature F\n"
++                 "  --top-k N --top-p F --top-n-sigma F (alias --top-nsigma) --temperature F\n"
++                 "  --top-n-sigma F      keep logits within F standard deviations of the best before top-k\n"
++                 "                       (alias --top-nsigma; default -1, <= 0 disables)\n"
+                  "  --dump-logits PATH   write one line of raw logits per position\n"
+                  "  --logits-stride N    store every Nth row plus final input (default 1); N>1 requires --max-new 1\n"
+                  "  --dump-residual PATH write the final R (hc x n_embd, f32) for head bisection\n"
+@@ -2532,6 +2536,12 @@ int main(int argc, char** argv) {
+         else if (a == "--seed") { o.seed = (uint64_t) std::atoll(next("--seed")); o.greedy = false; }
+         else if (a == "--top-k") o.top_k = std::atoi(next("--top-k"));
+         else if (a == "--top-p") o.top_p = (float) std::atof(next("--top-p"));
++        else if (a == "--top-n-sigma" || a == "--top-nsigma") {
++            if (!strata::top_n_sigma::parse(next(a.c_str()), o.top_n_sigma)) {
++                std::fprintf(stderr, "--top-n-sigma requires a finite number\n");
++                return 2;
++            }
++        }
+         else if (a == "--temperature") o.temperature = (float) std::atof(next("--temperature"));
+         else if (a == "--dump-logits") o.dump_logits = next("--dump-logits");
+         else if (a == "--logits-stride") {
+@@ -7168,6 +7178,7 @@ int main(int argc, char** argv) {
+     sp.seed = o.seed;
+     sp.top_k = o.top_k;
+     sp.top_p = o.top_p;
++    sp.top_n_sigma = o.top_n_sigma;
+     sp.temperature = o.temperature;
+     // what this run actually samples with (the speculative loop below gets the same parameters); serve samples
+     // per request instead
+@@ -7178,6 +7189,8 @@ int main(int argc, char** argv) {
+             std::fprintf(stderr, "strata generate: sampling temperature=%g top_k=%d top_p=%g seed=%llu\n",
+                          (double) sp.temperature, sp.top_k > 0 && sp.top_k < 64 ? sp.top_k : 64, (double) sp.top_p,
+                          (unsigned long long) sp.seed);
++        if (!sp.greedy && sp.temperature > 0.0f && sp.top_n_sigma > 0.0f)
++            std::fprintf(stderr, "strata generate: top_n_sigma=%g\n", (double) sp.top_n_sigma);
+     }
+ 
+     std::FILE* dump = nullptr;
+@@ -12446,10 +12459,10 @@ int main(int argc, char** argv) {
+             }
+             char* endp = nullptr;
+             const long long max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);
+-            // optional sampling keys between max_new and the ids: temperature=F, top_p=F, top_k=N, min_p=F,
++            // optional sampling keys between max_new and the ids: temperature=F, top_p=F, top_k=N, min_p=F, top_n_sigma=F,
+             // penalty_last_n=N, penalty_repeat=F, penalty_freq=F, penalty_present=F, seed=N (text requests
+             // only).  Absent keys keep today's behavior: greedy, no penalties.
+-            float req_temperature = 0.0f, req_top_p = 1.0f;
++            float req_temperature = 0.0f, req_top_p = 1.0f, req_top_n_sigma = o.top_n_sigma;
+             int req_top_k = 20;   // the sampler's own default; the sampled path REQUIRES top_k in 1..64
+             unsigned long long req_seed = 0;
+             float req_min_p = 0.0f, req_penalty_repeat = 1.0f, req_penalty_freq = 0.0f, req_penalty_present = 0.0f;
+@@ -12497,6 +12510,7 @@ int main(int argc, char** argv) {
+                     else if (key == "top_p") req_top_p = fv;
+                     else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
+                     else if (key == "min_p") req_min_p = fv;
++                    else if (key == "top_n_sigma") req_top_n_sigma = fv;
+                     else if (key == "penalty_last_n") req_penalty_last_n = std::atoi(tok.c_str() + eq + 1);
+                     else if (key == "penalty_repeat") req_penalty_repeat = fv;
+                     else if (key == "penalty_freq") req_penalty_freq = fv;
+@@ -14090,6 +14104,7 @@ int main(int argc, char** argv) {
+             req_sp.greedy = req_temperature <= 0.0f;
+             req_sp.temperature = req_temperature;
+             req_sp.top_p = req_top_p;
++            req_sp.top_n_sigma = req_top_n_sigma;
+             req_sp.top_k = req_top_k;
+             req_sp.seed = req_seed ? req_seed
+                                    : (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count();
+diff --git a/src/qwen35/q36_engine.cu b/src/qwen35/q36_engine.cu
+index 03660de..4322a3e 100644
+--- a/src/qwen35/q36_engine.cu
++++ b/src/qwen35/q36_engine.cu
+@@ -23,6 +23,7 @@
+ #include "strata/kernels/native_mmvq.hpp"
+ #include "strata/kernels/native_moe.hpp"
+ #include "strata/kernels/native_router.hpp"
++#include "strata/kernels/top_n_sigma.hpp"
+ #include "strata/prefill/gemm.hpp"
+ #include "strata/prefill/moe_mmq.hpp"
+ #include "strata/qwen35/engine.hpp"
+@@ -3011,6 +3012,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
+ // ------------------------------------------------------------------------------------------------ sampling
+ struct Sampling {
+     float temperature = 0.f, top_p = 1.f, min_p = 0.f, repeat = 1.f, freq = 0.f, present = 0.f;
++    float top_n_sigma = -1.f;
+     int top_k = 20, last_n = 0;
+     unsigned long long seed = 0;
+     bool needs_logits() const { return temperature > 0.f || repeat != 1.f || freq != 0.f || present != 0.f; }
+@@ -3032,7 +3034,7 @@ int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>
+     std::vector<int> idx(lg.size());
+     for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int) i;
+     std::partial_sort(idx.begin(), idx.begin() + kk, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
+-    idx.resize((size_t) kk);
++    idx.resize((size_t) strata::top_n_sigma::keep_indexed(lg.data(), (int) lg.size(), idx.data(), kk, s.top_n_sigma));
+     std::vector<double> p(idx.size());
+     const double mx = lg[(size_t) idx[0]];
+     double sum = 0;
+@@ -3189,6 +3191,7 @@ struct Serve {
+     // decode windows of the other slots between two chunks of a prompt read: STRATA_Q36_READ_WINDOWS (default 1; a chunk
+     // takes ~0.15 s at 512 tokens, a window ~0.012 s: more windows give the decoding slots more of the time a read takes)
+     int read_windows = 1;
++    float default_top_n_sigma = -1.f;
+ 
+     explicit Serve(Engine& e) : E(e), slots((size_t) e.n_sess) {
+         if (const char* v = std::getenv("STRATA_Q36_READ_WINDOWS")) read_windows = std::max(0, std::min(64, std::atoi(v)));
+@@ -3451,6 +3454,7 @@ struct Serve {
+         }
+         const long long max_new = std::strtoll(p, &p, 10);
+         Sampling smp;
++        smp.top_n_sigma = default_top_n_sigma;
+         std::vector<uint64_t> img_keys;
+         for (;;) {
+             while (*p == ' ') ++p;
+@@ -3465,6 +3469,7 @@ struct Serve {
+             else if (key == "top_p") smp.top_p = std::strtof(v, nullptr);
+             else if (key == "top_k") smp.top_k = std::atoi(v);
+             else if (key == "min_p") smp.min_p = std::strtof(v, nullptr);
++            else if (key == "top_n_sigma") smp.top_n_sigma = std::strtof(v, nullptr);
+             else if (key == "penalty_last_n") smp.last_n = std::atoi(v);
+             else if (key == "penalty_repeat") smp.repeat = std::strtof(v, nullptr);
+             else if (key == "penalty_freq") smp.freq = std::strtof(v, nullptr);
+@@ -3725,8 +3730,9 @@ struct Serve {
+     }
+ };
+ 
+-int serve(Engine& E) {
++int serve(Engine& E, float top_n_sigma) {
+     Serve sv(E);
++    sv.default_top_n_sigma = top_n_sigma;
+     return sv.run();
+ }
+ 
+@@ -3739,6 +3745,7 @@ int strata::qwen35::run(int argc, char** argv) {
+     bool warm = true;
+     int expert_slots = 0, batch = 0, draft_vocab = -1;
+     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
++    float top_n_sigma = -1.f;
+     for (int i = 1; i < argc; ++i) {
+         const std::string a = argv[i];
+         auto next = [&]() -> std::string {
+@@ -3753,6 +3760,12 @@ int strata::qwen35::run(int argc, char** argv) {
+         else if (a == "--gpu") (void) next();   // applied by strata before the switch (CUDA/HIP_VISIBLE_DEVICES)
+         else if (a == "--greedy") {}            // --tokens decodes greedily here anyway
+         else if (a == "--serve") serve_mode = true;
++        else if (a == "--top-n-sigma" || a == "--top-nsigma") {
++            if (!strata::top_n_sigma::parse(next().c_str(), top_n_sigma)) {
++                std::fprintf(stderr, "--top-n-sigma requires a finite number\n");
++                return 2;
++            }
++        }
+         else if (a == "--max-context" || a == "--ctx") ctx = std::atoi(next().c_str());
+         else if (a == "--chunk" || a == "--prefill") { const std::string v = next(); chunk = v == "auto" ? 0 : std::atoi(v.c_str()); }
+         else if (a == "--tokens") tokens = next();
+@@ -3789,7 +3802,7 @@ int strata::qwen35::run(int argc, char** argv) {
+         } else {
+             std::fprintf(stderr,
+                          "usage: strata-q36 --model GGUF [--max-context 32768] [--chunk 512] [--no-graph]\n"
+-                         "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N "
++                         "       (--serve [--top-n-sigma F] | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N "
+                          "--bench-tg N)\n");
+             return 2;
+         }
+@@ -3886,7 +3899,7 @@ int strata::qwen35::run(int argc, char** argv) {
+     E.bmtp = (batch_mtp || (std::getenv("STRATA_BATCH_MTP") != nullptr && std::string(std::getenv("STRATA_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
+     if (batch_mtp && !E.bmtp) std::fprintf(stderr, "strata-q36: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
+     if (warm) E.warmup();
+-    if (serve_mode) return serve(E);
++    if (serve_mode) return serve(E, top_n_sigma);
+     if (bench_pp > 0 || bench_tg > 0) {
+         // llama-bench's shapes: a prompt of bench_pp tokens from a fresh state, then bench_tg tokens one at a time
+         std::vector<int32_t> toks((size_t) std::max(bench_pp, 1));
+diff --git a/sycl/include/strata/core/coupled_draft.hpp b/sycl/include/strata/core/coupled_draft.hpp
+index f7640d5..c049861 100644
+--- a/sycl/include/strata/core/coupled_draft.hpp
++++ b/sycl/include/strata/core/coupled_draft.hpp
+@@ -1,7 +1,7 @@
+ // include/strata/core/coupled_draft.hpp - COUPLED DRAFT SAMPLING (STRATA_SPEC_COUPLED=1, off by default).
+ //
+ // Under sampling the verify window samples row t of a window at position pos0 as Philox(seed, pos0 + t) over the
+-// sampler chain (penalties -> top_k -> top_p -> min_p -> temperature -> inverse-CDF pick; verify.cpp run(),
++// sampler chain (penalties -> top_n_sigma -> top_k -> top_p -> min_p -> temperature -> inverse-CDF pick; verify.cpp run(),
+ // sampler.cu), and a draft is kept only when it EQUALS that row's pick.  The output is therefore a function of the
+ // seed alone, whatever the drafts are: drafts only decide how many tokens a window yields.
+ //
+diff --git a/sycl/include/strata/kernels/sampler.hpp b/sycl/include/strata/kernels/sampler.hpp
+index ed6eae1..63b6f69 100644
+--- a/sycl/include/strata/kernels/sampler.hpp
++++ b/sycl/include/strata/kernels/sampler.hpp
+@@ -1,6 +1,6 @@
+ // include/strata/kernels/sampler.hpp - the sampler chain, host-callable (P2.S2).
+ //
+-//     penalties -> top_k -> top_p -> min_p -> temperature -> pick
++//     penalties -> top_n_sigma -> top_k -> top_p -> min_p -> temperature -> pick
+ //
+ // llama.cpp's default chain (issue #53): ONE penalties stage, first, and temperature AFTER the truncation filters;
+ // top_p cuts before min_p.  `src/kernels/cuda/sampler.cu` has the details and `sampler_parity` pins them.
+@@ -26,6 +26,7 @@ struct SamplerParams {
+     uint64_t seed = 0;           // drives Philox, which is counter-based on (seed, token index)
+     uint64_t counter = 0;        // absolute draw index of row 0; advance across decode calls
+     bool greedy = false;
++    float top_n_sigma = -1.0f;   // <= 0 disables; keep logits >= max - N * population standard deviation
+ };
+ 
+ // logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.
+diff --git a/sycl/src/kernels/cuda/sampler.dp.cpp b/sycl/src/kernels/cuda/sampler.dp.cpp
+index be751a4..fea5ec5 100644
+--- a/sycl/src/kernels/cuda/sampler.dp.cpp
++++ b/sycl/src/kernels/cuda/sampler.dp.cpp
+@@ -1,6 +1,6 @@
+ // src/kernels/cuda/sampler.cu - P2.S2: the sampler chain, in llama.cpp's order.
+ //
+-//     penalties -> top_k -> top_p -> min_p -> temperature -> pick
++//     penalties -> top_n_sigma -> top_k -> top_p -> min_p -> temperature -> pick
+ //
+ // THE ORDER IS THE WHOLE CONTENT OF THIS FILE.  llama.cpp builds its chain by walking `params.samplers`, whose
+ // default is { PENALTIES, DRY, TOP_N_SIGMA, TOP_K, TYPICAL_P, TOP_P, MIN_P, XTC, TEMPERATURE } (`common/common.h`
+@@ -25,6 +25,7 @@
+ #include "strata/sycl_queue.hpp"
+ #include "strata/sycl_math.hpp"
+ #include "strata/kernels/sampler.hpp"
++#include "strata/kernels/top_n_sigma.hpp"
+ #include "strata/core/coupled_draft.hpp"
+ #include "strata/core/emulate.hpp"
+ 
+@@ -404,6 +405,12 @@ auto &sv = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(
+ }
+ #endif  // !__HIPCC__
+ 
++template<class Score>
++inline float sigma_width(sycl::nd_item<3> item, float n, int nv, Score score) {
++    return top_n_sigma::width(n, nv, (int) item.get_local_id(2), (int) item.get_local_range(2), score,
++        [&](auto x) { return sycl::reduce_over_group(item.get_group(), x, sycl::plus<>()); });
++}
++
+ /// **THE SAMPLED PATH, ONE BLOCK PER TOKEN.**  The kernel below replaced a version that ran the whole chain
+ /// in ONE THREAD per token (`<<<ceil(T/64), 64>>>`, so a 4-token window fielded four threads): `top_k` alone
+ /// was `k` sequential scans of the vocabulary with an inner sweep over the already-taken list - 20 x 248,320
+@@ -585,6 +592,13 @@ __dpct_inline__ void sampler_kernel(const float *__restrict__ logits,
+         item_ct1.barrier(sycl::access::fence_space::local_space);
+     }
+ 
++    if (p.top_n_sigma > 0.0f && k > 1) {
++        const float span = sigma_width(item_ct1, p.top_n_sigma, n_vocab, [&](int v) {
++            return apply_penalties(l[v], hit_count(v, dpct_local), p);
++        });
++        k = top_n_sigma::keep(sel_logit, k, span);
++    }
++
+     // ---- top_p over the top_k list (penalised logits, descending as the selection produced them), then min_p,
+     // then temperature and one Philox draw - llama.cpp's order (issue #53).  Every thread computes the same chain
+     // redundantly over `sel_*` - the arithmetic is the serial kernel's, instruction for instruction - so they
+@@ -802,24 +816,9 @@ inline void sampled_tail_warp(const int *sel_ids, const float *sel_logit, int k,
+     }
+ }
+ 
+-/// **THE ONE-BLOCK SAMPLED PATH: `sampler_kernel` WITHOUT THE `taken` SWEEP.**  Round i's candidates are the logits
+-/// strictly AFTER round i-1's pick in the selection order, `s < prev_v || (s == prev_v && v > prev_i)`, which is
+-/// exactly the set `taken` left: the picks so far are the first i of the order, so what comes after the last one is
+-/// what has not been picked.  The round is then the same block argmax with the same tie rule, so the list is the
+-/// same list in the same order.  An empty round leaves (-inf, id 0) as before, and every round after it is empty
+-/// in both versions (nothing after -inf beats -inf).  O(k x n_vocab) per row instead of O(k^2 x n_vocab), then warp
+-/// 0 runs the tail.  `STRATA_SAMPLER_ONE_BLOCK=1`, and the fallback when the split path cannot run.
+-/*
+-DPCT1110: The total declared local variable size in device function
+-sampler_one_block_kernel exceeds 128 bytes and may cause high register pressure.
+-Consult with your hardware vendor to find the total register size available and
+-adjust the code, or use smaller sub-group size to avoid high register pressure.
+-*/
+-__dpct_inline__ void
+-sampler_one_block_kernel(const float *__restrict__ logits, int n_vocab,
+-                         const int *__restrict__ history, int history_len,
+-                         const SamplerParams p, int *__restrict__ out,
+-                         uint8_t *dpct_local) {
++// Shared by the one-block selector and the split path's optional full-row reduction.
++inline auto row_scores(const float* logits, int n_vocab, const int* history, int history_len,
++                       const SamplerParams& p, uint8_t* dpct_local) {
+     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+     const int t = item_ct1.get_group(2);
+     const float* l = logits + (size_t) t * n_vocab;
+@@ -857,12 +856,35 @@ sampler_one_block_kernel(const float *__restrict__ logits, int n_vocab,
+         */
+         item_ct1.barrier(sycl::access::fence_space::local_space);
+     }
+-    auto hit_count = [&](int v, uint8_t *dpct_local) -> int {
+-        if (!use_bits || !(penal_bits[v >> 5] & (1u << (v & 31)))) return 0;
+-        return history_count(hrow, hlen, v);
++    return [=, &p](int v) {
++        const int hits = use_bits && (penal_bits[v >> 5] & (1u << (v & 31))) ? history_count(hrow, hlen, v) : 0;
++        return apply_penalties(l[v], hits, p);
+     };
++}
+ 
+-    const int k = sampled_k(p.top_k, n_vocab);
++/// **THE ONE-BLOCK SAMPLED PATH: `sampler_kernel` WITHOUT THE `taken` SWEEP.**  Round i's candidates are the logits
++/// strictly AFTER round i-1's pick in the selection order, `s < prev_v || (s == prev_v && v > prev_i)`, which is
++/// exactly the set `taken` left: the picks so far are the first i of the order, so what comes after the last one is
++/// what has not been picked.  The round is then the same block argmax with the same tie rule, so the list is the
++/// same list in the same order.  An empty round leaves (-inf, id 0) as before, and every round after it is empty
++/// in both versions (nothing after -inf beats -inf).  O(k x n_vocab) per row instead of O(k^2 x n_vocab), then warp
++/// 0 runs the tail.  `STRATA_SAMPLER_ONE_BLOCK=1`, and the fallback when the split path cannot run.
++/*
++DPCT1110: The total declared local variable size in device function
++sampler_one_block_kernel exceeds 128 bytes and may cause high register pressure.
++Consult with your hardware vendor to find the total register size available and
++adjust the code, or use smaller sub-group size to avoid high register pressure.
++*/
++__dpct_inline__ void
++sampler_one_block_kernel(const float *__restrict__ logits, int n_vocab,
++                         const int *__restrict__ history, int history_len,
++                         const SamplerParams p, int *__restrict__ out,
++                         uint8_t *dpct_local) {
++    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
++    const int t = item_ct1.get_group(2);
++    auto score = row_scores(logits, n_vocab, history, history_len, p, dpct_local);
++
++    int k = sampled_k(p.top_k, n_vocab);
+     auto &sel_ids =
+         *sycl::ext::oneapi::group_local_memory_for_overwrite<int[kSelMax]>(
+             sycl::ext::oneapi::this_work_item::get_work_group<3>());
+@@ -886,7 +908,7 @@ sampler_one_block_kernel(const float *__restrict__ logits, int n_vocab,
+         int best = n_vocab;
+         for (int v = item_ct1.get_local_id(2); v < n_vocab;
+              v += item_ct1.get_local_range(2)) {
+-            const float s = apply_penalties(l[v], hit_count(v, dpct_local), p);
++            const float s = score(v);
+             if ((s < prev_v || (s == prev_v && v > prev_i)) && s > bv) { bv = s; best = v; }
+         }
+         for (int off = 16; off > 0; off >>= 1) {
+@@ -953,6 +975,10 @@ sampler_one_block_kernel(const float *__restrict__ logits, int n_vocab,
+         prev_v = sel_logit[i];
+         prev_i = sel_ids[i];
+     }
++    if (p.top_n_sigma > 0.0f && k > 1) {
++        const float span = sigma_width(item_ct1, p.top_n_sigma, n_vocab, score);
++        k = top_n_sigma::keep(sel_logit, k, span);
++    }
+     if (warp != 0) return;
+     sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
+ }
+@@ -1143,7 +1169,7 @@ sampler_split_part_kernel(const float *__restrict__ logits, int n_vocab,
+ __dpct_inline__ void
+ sampler_split_merge_kernel(const sycl::int2 *__restrict__ cand, int n_blocks,
+                            int n_vocab, const SamplerParams p, int k,
+-                           int *__restrict__ out) {
++                           const float* spans, int *__restrict__ out) {
+     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+     const int t = item_ct1.get_group(2);
+     const int lane = (int)item_ct1.get_local_id(2);
+@@ -1167,6 +1193,7 @@ sampler_split_merge_kernel(const sycl::int2 *__restrict__ cand, int n_blocks,
+         if (lane == 0) { sel_ids[i] = id < n_vocab ? id : 0; sel_logit[i] = v; }
+     });
+     sycl::group_barrier(sycl::ext::oneapi::this_work_item::get_sub_group());
++    if (spans) k = top_n_sigma::keep(sel_logit, k, spans[t]);
+     sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
+ }
+ 
+@@ -1203,11 +1230,11 @@ __dpct_inline__ void coupled_stage_kernel(const SamplerParams *__restrict__ mp,
+ __dpct_inline__ void coupled_penalize_kernel(
+     float *__restrict__ logits, int nv, const int *__restrict__ id_to_sub,
+     int id_vocab, const SamplerParams *__restrict__ dp,
+-    const int *__restrict__ ring, int cap, int j, uint8_t *dpct_local) {
++    const int *__restrict__ ring, int cap, int j, float* span, uint8_t *dpct_local) {
+     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+     const SamplerParams p = *dp;
+     const int h = strata::core::coupled_hist_len(p.penalty_last_n, cap);
+-    if (h <= 0) return;
++    if (h <= 0 && !(p.top_n_sigma > 0.0f)) return;
+     const int* hrow = ring + strata::core::coupled_hist_start(cap, j, h);
+     auto seen = (unsigned int *)dpct_local;
+     const int words = (nv + 31) / 32;
+@@ -1232,6 +1259,11 @@ __dpct_inline__ void coupled_penalize_kernel(
+             bit) continue;
+         logits[s] = apply_penalties(logits[s], history_count(hrow, h, v), p);
+     }
++    if (p.top_n_sigma > 0.0f) {
++        item_ct1.barrier();
++        const float w = sigma_width(item_ct1, p.top_n_sigma, nv, [&](int v) { return logits[v]; });
++        if (item_ct1.get_local_id(2) == 0) *span = w;
++    }
+ }
+ 
+ /// The merge of `sampler_split_merge_kernel` (lists of `kpart` entries, the request's top_k taken from them), then
+@@ -1247,7 +1279,7 @@ __dpct_inline__ void coupled_merge_kernel(
+             2);
+     SamplerParams p = *dp;
+     p.counter = strata::core::coupled_draft_counter((int64_t) step_rec[0]);
+-    const int k = sampled_k(p.top_k, nv);    // <= kpart: the first k of a union lie in the first k of each list
++    int k = sampled_k(p.top_k, nv);    // <= kpart: the first k of a union lie in the first k of each list
+     auto &lists = *sycl::ext::oneapi::group_local_memory_for_overwrite<
+         sycl::int2[kSplitMaxBlocks * kSelMax]>(
+         sycl::ext::oneapi::this_work_item::get_work_group<3>());
+@@ -1271,6 +1303,7 @@ __dpct_inline__ void coupled_merge_kernel(
+         if (lane == 0) { sel_ids[i] = id < nv ? id : 0; sel_logit[i] = v; }
+     });
+     sycl::group_barrier(sycl::ext::oneapi::this_work_item::get_sub_group());
++    if (p.top_n_sigma > 0.0f) k = top_n_sigma::keep(sel_logit, k, *(const float*) (cand + n_blocks * kpart));
+     if (p.greedy || p.temperature <= 0.0f) {   // never launched for greedy requests; the argmax, defensively
+         if (lane == 0) { pick[0] = sel_ids[0]; prob[0] = 1.0f; }
+     } else {
+@@ -1365,7 +1398,7 @@ sycl::int2 *split_scratch(void *stream, size_t entries) {
+     }
+     if (slot->entries >= entries) return slot->ptr;
+     if (slot->failed != 0 && entries >= slot->failed) return nullptr;
+-    constexpr size_t kCap = (size_t) kSplitMaxRows * kSplitMaxBlocks * kSelMax;
++    constexpr size_t kCap = (size_t) kSplitMaxRows * (kSplitMaxBlocks * kSelMax + 1);
+     size_t want = 2 * slot->entries < kCap ? 2 * slot->entries : kCap;
+     if (want < entries) want = entries;
+     sycl::int2 *ptr = nullptr;
+@@ -1573,8 +1606,25 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
+         if (sampled_path() == SampledPath::Split && n_blocks <= kSplitMaxBlocks && n_tokens <= kSplitMaxRows &&
+             !stream_capturing(stream))
+             // sized for 16 rows and 64 entries at least, so a verify window or a wider top_k does not regrow it
+-            scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
++            scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) *
++                                    (n_blocks * kSelMax + (p.top_n_sigma > 0.0f ? 1 : 0)));
+         if (scratch != nullptr) {
++            float* spans = nullptr;
++            if (p.top_n_sigma > 0.0f && k > 1) {
++                // Full adjusted rows, not the truncated lists. One float per row after the lists.
++                spans = (float*) (scratch + (size_t) n_tokens * n_blocks * k);
++                strata::q_of(stream)->submit([&](sycl::handler& cgh) {
++                    sycl::local_accessor<uint8_t, 1> bits(sycl::range<1>(shmem ? shmem : 1), cgh);
++                    cgh.parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, (size_t) n_tokens * 1024),
++                                                        sycl::range<3>(1, 1, 1024)),
++                        [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(32)]] {
++                            auto score = row_scores(logits, n_vocab, history, history_len, p,
++                                bits.get_multi_ptr<sycl::access::decorated::no>().get());
++                            const float w = sigma_width(item, p.top_n_sigma, n_vocab, score);
++                            if (item.get_local_id(2) == 0) spans[item.get_group(2)] = w;
++                        });
++                });
++            }
+             {
+                 auto exp_props = sycl::ext::oneapi::experimental::properties{
+                     sycl::ext::oneapi::experimental::use_root_sync};
+@@ -1611,7 +1661,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
+                         [=](sycl::nd_item<3> item_ct1)
+                             [[sycl::reqd_sub_group_size(32)]] {
+                                 sampler_split_merge_kernel(scratch, n_blocks,
+-                                                           n_vocab, p, k, out);
++                                                           n_vocab, p, k, spans, out);
+                             });
+             }
+         } else {
+@@ -1675,7 +1725,7 @@ void coupled_check(const char* what) {
+ 
+ size_t coupled_draft_scratch_bytes(int nv) {
+     if (nv <= 0 || coupled_blocks(nv) > kSplitMaxBlocks) return 0;
+-    return (size_t)coupled_blocks(nv) * (size_t)kSelMax * sizeof(sycl::int2);
++    return (size_t)coupled_blocks(nv) * (size_t)kSelMax * sizeof(sycl::int2) + sizeof(float);
+ }
+ 
+ void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapped_hist, SamplerParams* params,
+@@ -1731,7 +1781,7 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
+                 exp_props, [=](sycl::nd_item<3> item_ct1) {
+                     coupled_penalize_kernel(
+                         logits, nv, id_to_sub, id_vocab, params, ring, cap, j,
+-                        dpct_local_acc_ct1
++                        (float*) ((sycl::int2*) scratch + n_blocks * kpart), dpct_local_acc_ct1
+                             .get_multi_ptr<sycl::access::decorated::no>()
+                             .get());
+                 });
+diff --git a/sycl/src/kernels/sampler_parity.cpp b/sycl/src/kernels/sampler_parity.cpp
+index 7938ed9..5fd6136 100644
+--- a/sycl/src/kernels/sampler_parity.cpp
++++ b/sycl/src/kernels/sampler_parity.cpp
+@@ -523,6 +523,8 @@ void bench_sampled() {
+     dpct::get_current_device().destroy_queue(s);
+ }
+ 
++#include "top_n_sigma_parity.inc"
++
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
+@@ -543,7 +545,7 @@ int main(int argc, char** argv) {
+         bench_sampled();
+         return 0;
+     }
+-    int bad = 0;
++    int bad = top_n_sigma_parity();
+     const int NV = 512, NT = 4;
+ 
+     // ---- fixture 1: plain greedy.  top_k = 0 (disabled), top_p = 1 (disabled), T = 1 -> argmax.
+diff --git a/sycl/src/program/generate.cpp b/sycl/src/program/generate.cpp
+index 2a4db4d..28b11d1 100644
+--- a/sycl/src/program/generate.cpp
++++ b/sycl/src/program/generate.cpp
+@@ -55,6 +55,7 @@ namespace strata::prefill { void set_nonresident_share(double share); }   // SYC
+ #include "strata/kernels/iq_kernels.hpp"
+ #include "strata/kernels/s2_expert_grouped.hpp"
+ #include "strata/kernels/sampler.hpp"
++#include "strata/kernels/top_n_sigma.hpp"
+ #include "strata/kernels/verify_kernels.hpp"
+ #include "strata/kernels/elementwise.hpp"
+ #include "strata/kernels/shared_expert.hpp"
+@@ -407,6 +408,7 @@ struct Options {
+     uint64_t seed = 0;
+     int top_k = 20;
+     float top_p = 0.95f;
++    float top_n_sigma = -1.0f;
+     float temperature = 1.0f;
+     std::string dump_logits;          // one line of logits per generated position
+     int64_t logits_stride = 1;        // storage selection; all prompt tokens remain conditioned
+@@ -806,7 +808,9 @@ void usage() {
+                  "                       YaRN's knobs; defaults: -1 (auto: 1 for yarn), 1, 32, 1\n"
+                  "  --greedy             argmax (the default)\n"
+                  "  --seed S             enable sampling with this Philox seed\n"
+-                 "  --top-k N --top-p F --temperature F\n"
++                 "  --top-k N --top-p F --top-n-sigma F (alias --top-nsigma) --temperature F\n"
++                 "  --top-n-sigma F      keep logits within F standard deviations of the best before top-k\n"
++                 "                       (alias --top-nsigma; default -1, <= 0 disables)\n"
+                  "  --dump-logits PATH   write one line of raw logits per position\n"
+                  "  --logits-stride N    store every Nth row plus final input (default 1); N>1 requires --max-new 1\n"
+                  "  --dump-residual PATH write the final R (hc x n_embd, f32) for head bisection\n"
+@@ -1797,6 +1801,12 @@ int main(int argc, char **argv) try {
+         else if (a == "--seed") { o.seed = (uint64_t) std::atoll(next("--seed")); o.greedy = false; }
+         else if (a == "--top-k") o.top_k = std::atoi(next("--top-k"));
+         else if (a == "--top-p") o.top_p = (float) std::atof(next("--top-p"));
++        else if (a == "--top-n-sigma" || a == "--top-nsigma") {
++            if (!strata::top_n_sigma::parse(next(a.c_str()), o.top_n_sigma)) {
++                std::fprintf(stderr, "--top-n-sigma requires a finite number\n");
++                return 2;
++            }
++        }
+         else if (a == "--temperature") o.temperature = (float) std::atof(next("--temperature"));
+         else if (a == "--dump-logits") o.dump_logits = next("--dump-logits");
+         else if (a == "--logits-stride") {
+@@ -5583,6 +5593,7 @@ int main(int argc, char **argv) try {
+     sp.seed = o.seed;
+     sp.top_k = o.top_k;
+     sp.top_p = o.top_p;
++    sp.top_n_sigma = o.top_n_sigma;
+     sp.temperature = o.temperature;
+     // what this run actually samples with (the speculative loop below gets the same parameters); serve samples
+     // per request instead
+@@ -5593,6 +5604,8 @@ int main(int argc, char **argv) try {
+             std::fprintf(stderr, "strata generate: sampling temperature=%g top_k=%d top_p=%g seed=%llu\n",
+                          (double) sp.temperature, sp.top_k > 0 && sp.top_k < 64 ? sp.top_k : 64, (double) sp.top_p,
+                          (unsigned long long) sp.seed);
++        if (!sp.greedy && sp.temperature > 0.0f && sp.top_n_sigma > 0.0f)
++            std::fprintf(stderr, "strata generate: top_n_sigma=%g\n", (double) sp.top_n_sigma);
+     }
+ 
+     std::FILE* dump = nullptr;
+@@ -9654,10 +9667,10 @@ int main(int argc, char **argv) try {
+             }
+             char* endp = nullptr;
+             const long long max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);
+-            // optional sampling keys between max_new and the ids: temperature=F, top_p=F, top_k=N, min_p=F,
++            // optional sampling keys between max_new and the ids: temperature=F, top_p=F, top_k=N, min_p=F, top_n_sigma=F,
+             // penalty_last_n=N, penalty_repeat=F, penalty_freq=F, penalty_present=F, seed=N (text requests
+             // only).  Absent keys keep today's behavior: greedy, no penalties.
+-            float req_temperature = 0.0f, req_top_p = 1.0f;
++            float req_temperature = 0.0f, req_top_p = 1.0f, req_top_n_sigma = o.top_n_sigma;
+             int req_top_k = 20;   // the sampler's own default; the sampled path REQUIRES top_k in 1..64
+             unsigned long long req_seed = 0;
+             float req_min_p = 0.0f, req_penalty_repeat = 1.0f, req_penalty_freq = 0.0f, req_penalty_present = 0.0f;
+@@ -9696,6 +9709,7 @@ int main(int argc, char **argv) try {
+                     else if (key == "top_p") req_top_p = fv;
+                     else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
+                     else if (key == "min_p") req_min_p = fv;
++                    else if (key == "top_n_sigma") req_top_n_sigma = fv;
+                     else if (key == "penalty_last_n") req_penalty_last_n = std::atoi(tok.c_str() + eq + 1);
+                     else if (key == "penalty_repeat") req_penalty_repeat = fv;
+                     else if (key == "penalty_freq") req_penalty_freq = fv;
+@@ -10565,6 +10579,7 @@ int main(int argc, char **argv) try {
+             req_sp.greedy = req_temperature <= 0.0f;
+             req_sp.temperature = req_temperature;
+             req_sp.top_p = req_top_p;
++            req_sp.top_n_sigma = req_top_n_sigma;
+             req_sp.top_k = req_top_k;
+             req_sp.seed = req_seed ? req_seed
+                                    : (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count();
+diff --git a/tests/core/top_n_sigma_test.cpp b/tests/core/top_n_sigma_test.cpp
+new file mode 100644
+index 0000000..302aab6
+--- /dev/null
++++ b/tests/core/top_n_sigma_test.cpp
+@@ -0,0 +1,46 @@
++// No model or device required. Exercise the same row statistic and prefix cut as the device samplers.
++#include "strata/kernels/sampler.hpp"
++#include "strata/kernels/top_n_sigma.hpp"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <numeric>
++#include <vector>
++
++int main() {
++    int bad = 0;
++    float arg = 0;
++    if (!strata::top_n_sigma::parse("1.75", arg) || arg != 1.75f) ++bad;
++    for (const char* text : {"", "nan", "inf", "1e60", "2.0junk"})
++        if (strata::top_n_sigma::parse(text, arg)) ++bad;
++    auto check = [&](const char* name, const std::vector<float>& row, float n, int k, int expected) {
++        std::vector<int> order(row.size());
++        std::iota(order.begin(), order.end(), 0);
++        std::partial_sort(order.begin(), order.begin() + k, order.end(), [&](int a, int b) { return row[a] > row[b]; });
++        const int got = strata::top_n_sigma::keep_indexed(row.data(), (int) row.size(), order.data(), k, n);
++        if (got != expected) {
++            std::fprintf(stderr, "%s: kept %d, expected %d\n", name, got, expected);
++            ++bad;
++        }
++    };
++
++    // llama.cpp tests/test-sampling.cpp: only 0.3 and 0.4 survive n=1, both other settings keep all four.
++    const std::vector<float> lp = {std::log(0.1f), std::log(0.2f), std::log(0.3f), std::log(0.4f)};
++    check("default off", lp, strata::kernels::SamplerParams{}.top_n_sigma, 4, 4);
++    check("zero is not greedy", lp, 0, 4, 4);
++    check("one sigma", lp, 1, 4, 2);
++    check("three sigma", lp, 3, 4, 4);
++    check("empty", {}, 1, 0, 0);
++    check("singleton", {-5}, 1, 1, 1);
++    check("no valid logits", {-INFINITY, -INFINITY}, 1, 2, 2);
++    check("only one valid logit", {-INFINITY, -5, -INFINITY}, 1, 3, 1);
++    check("zero variance", {4, 4, 4}, 0.1f, 3, 3);
++    check("tied maxima", {2, -1, 2}, 0.1f, 3, 2);
++    check("population, not sample", {0, 2, 1}, 1, 3, 1);
++    check("strict cutoff", {0, -INFINITY, 2, -INFINITY}, 2, 4, 2);
++    check("fractional n", {0, -INFINITY, 2, -INFINITY}, 1.9f, 4, 1);
++    check("full row before top_k", {1, -12, 2}, 1, 2, 2);
++    check("large common offset", {10000, 10003, 10002, 10001}, 1, 4, 2);
++    return bad != 0;
++}
