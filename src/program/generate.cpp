@@ -2165,6 +2165,13 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
     constexpr int kExperts = 4, kTok = 4, kRounds = 10, kBlocks = 3;
     const char* mix_env=std::getenv("STRATA_SNB_TUNE");
     const bool mix=smt_arm && smt.size()==14 && mix_env && !std::strcmp(mix_env,"1");
+    const char* preset=std::getenv("STRATA_SNB_PRESET");
+    if (mix && preset && !std::strcmp(preset,"13")) {
+        cpu::set_pool_cores_smt(true);
+        cpu::set_pool_cores(std::vector<int>(smt.begin(),smt.begin()+13));
+        std::fprintf(stderr,"SNBStart: preset 13 workers, skipping pool measurement\n");
+        return cpu::PoolAffinity::All;
+    }
     const int ne=mix?4:2;
     const int64_t nl = lay.n_layers;
     std::vector<const uint8_t*> blobs((size_t) nl * kExperts, nullptr);

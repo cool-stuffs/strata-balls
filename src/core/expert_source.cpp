@@ -5756,6 +5756,11 @@ void ArenaExpertSource::lock_map(const std::string& path) {
         } else {
             (void) posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
             constexpr uint64_t kChunk = 8ull << 20;
+            const char* sparse_env = std::getenv("STRATA_SNB_SPARSE");
+            const bool sparse = sparse_env && !std::strcmp(sparse_env,"1") && page == 4096;
+            const off_t disk_end = ::lseek(fd,0,SEEK_END);
+            const uint64_t disk_bytes = disk_end > 0 ? std::min(bytes,(uint64_t)disk_end) : bytes;
+            std::atomic<uint64_t> skipped{0};
             const uint64_t chunks = (bytes + kChunk - 1) / kChunk;
             std::atomic<uint64_t> next{0}, got{0};
             std::atomic<int> bad{0};
@@ -5792,22 +5797,38 @@ void ArenaExpertSource::lock_map(const std::string& path) {
                     if (locked[(size_t) i]) continue;   // cached and locked above
                     const uint64_t off = i * kChunk, len = std::min(kChunk, bytes - off);
                     const size_t np = (size_t) ((len + page - 1) / page);
-                    const bool cached = mincore((uint8_t*) map_ + off, (size_t) len, vec.data()) == 0 &&
+                    const bool known = mincore((uint8_t*) map_ + off, (size_t) len, vec.data()) == 0;
+                    const bool cached = known &&
                         std::all_of(vec.begin(), vec.begin() + (std::ptrdiff_t) np, [](unsigned char c) { return (c & 1) != 0; });
                     if (cached) {
                         if (may_lock.load(std::memory_order_relaxed) && mlock((uint8_t*) map_ + off, (size_t) len) != 0)
                             may_lock.store(false);
                         continue;
                     }
-                    uint64_t done = 0;
-                    while (done < len) {
-                        const ssize_t r = ::pread(fd, buf.get(), (size_t) (len - done), (off_t) (off + done));
-                        if (r < 0 && errno == EINTR) continue;
-                        if (r <= 0) { bad.store(r < 0 ? errno : EIO); break; }
-                        done += (uint64_t) r;
+                    // Only prefetch file bytes. The SNBMap tail is anonymous memory.
+                    const uint64_t end = off < disk_bytes ? std::min(len,disk_bytes-off) : 0;
+                    const uint64_t unit = sparse && known ? 256ull*1024 : kChunk;
+                    auto hot = [&](uint64_t pos) {
+                        if (!sparse || !known) return false;
+                        for (uint64_t k=pos/page;k<(std::min(end,pos+unit)+page-1)/page;++k)
+                            if (!(vec[(size_t)k]&1)) return false;
+                        return true;
+                    };
+                    uint64_t pos=0, fetched=0;
+                    while (pos<end && !bad.load(std::memory_order_relaxed)) {
+                        if (hot(pos)) { pos=std::min(end,pos+unit); continue; }
+                        uint64_t limit=std::min(end,pos+unit);
+                        while (limit<end && !hot(limit)) limit=std::min(end,limit+unit);
+                        while (pos<limit) {
+                            const ssize_t r=::pread(fd,buf.get(),(size_t)(limit-pos),(off_t)(off+pos));
+                            if (r<0 && errno==EINTR) continue;
+                            if (r<=0) { bad.store(r<0 ? errno : EIO); break; }
+                            pos+=(uint64_t)r; fetched+=(uint64_t)r;
+                        }
                     }
-                    got.fetch_add(done, std::memory_order_relaxed);
-                    if (done == len && may_lock.load(std::memory_order_relaxed) &&
+                    got.fetch_add(fetched,std::memory_order_relaxed);
+                    if (pos==end) skipped.fetch_add(end-fetched,std::memory_order_relaxed);
+                    if (pos==end && may_lock.load(std::memory_order_relaxed) &&
                         mlock((uint8_t*) map_ + off, (size_t) len) != 0)
                         may_lock.store(false);   // the whole-map mlock below then says why
                 }
@@ -5817,6 +5838,8 @@ void ArenaExpertSource::lock_map(const std::string& path) {
             for (auto& t : pool) t.join();
             ::close(fd);
             const double s_read = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (sparse) std::fprintf(stderr,"SNBStart: pread=%.2f GiB skipped_in_partial=%.2f GiB readers=%d time=%.2fs error=%d\n",
+                double(got.load())/1073741824.,double(skipped.load())/1073741824.,readers,s_read,bad.load());
             char rb[320];
             if (bad.load() != 0)
                 std::snprintf(rb, sizeof rb, ", the rest by page faults (reading it stopped: %s)", std::strerror(bad.load()));
