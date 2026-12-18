@@ -1,3 +1,4 @@
+#include "strata/core/q4trace.hpp"
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/sm75_series.hpp"
@@ -932,7 +933,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         std::fprintf(stderr, "strata verify trace (#649): on\n");
 #endif
     }
-    prof_on_ = std::getenv("STRATA_VERIFY_PROFILE") != nullptr;
+    prof_on_ = q4tr::mode()==2 || std::getenv("STRATA_VERIFY_PROFILE") != nullptr;
     if (const char* rs = std::getenv("STRATA_ROUTE_STATS"); rs != nullptr && rs[0] == '1') {
         const size_t nrs = (size_t) 9 * (size_t) g.n_layers * 8;
         if (cudaMalloc((void**) &rs_dev_, nrs * 8) == cudaSuccess) {
@@ -944,7 +945,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         }
     }
     if (prof_on_) {
-        const size_t np = (size_t) g.n_layers * kProfPer + 4;
+        const size_t np = (size_t) g.n_layers * (kProfPer + (q4tr::mode()==2 ? 6 : 0)) + 4;
         if (cudaMalloc((void**) &prof_, np * 8) != cudaSuccess) { prof_on_ = false; prof_ = nullptr; cudaGetLastError(); }
         else { cudaMemset(prof_, 0, np * 8); prof_h_.assign(np, 0); }
     }
@@ -2074,6 +2075,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const bool fuse_head_gr = fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
                               !cvec().covers(g.n_layers - 1);
     auto post = [&](int64_t l, int grp) -> bool {
+        auto* q4p = prof_on_ && q4tr::mode()==2 && G==1 && !device_plan_ && !m_bal_ ?
+            prof_ + (size_t)g.n_layers*kProfPer+4+6*l : nullptr;
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         const uint32_t ring = (uint32_t) ((l - lb_) * G + grp + 1);
         const int64_t cap = (int64_t) n * K, capx = (int64_t) max_t_ * K;
@@ -2119,8 +2122,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 } else {
                 if (m_bal_ != nullptr)   // set_pcie_balance: the GPU's share starts as the plan arrives
                     wait_flag_ge_stamped(m_flagA_, ring, nullptr, m_bal_ + ((l - lb_) * 2 + grp) * 4, cs);
-                else
-                    wait_flag_ge(m_flagA_, ring, cs);              // the pool published this group's GPU plan
+                else if (q4p) {
+                    wait_flag_ge_stamped(m_flagA_, ring, q4p + 0, q4p + 1, cs);
+                } else {
+                    wait_flag_ge(m_flagA_, ring, cs);
+                } // the pool published this group's GPU plan
                 copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
                 }
             }
@@ -2130,7 +2136,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
             else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
                 wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
-            else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
+            else if (q4p) {
+                wait_flag_ge_stamped(m_flagB_, ring, q4p + 2, q4p + 3, cs);
+            } else {
+                wait_flag_ge(m_flagB_, ring, cs);
+            }                                                      // the PCIe share is in staging (DMA) or mapped
             if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
                 const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
                 uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
@@ -2151,8 +2161,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!fuse_rows) {
                     if (m_bal_ != nullptr)   // set_pcie_balance: ... and ends as it waits for the CPU's rows
                         wait_flag_ge_stamped(m_flag_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 2, nullptr, cs);
-                    else
-                        wait_flag_ge(m_flag_, ring, cs);           // the CPU's share is in the mapped rows
+                    else if (q4p) {
+                        wait_flag_ge_stamped(m_flag_, ring, q4p + 4, q4p + 5, cs);
+                    } else {
+                        wait_flag_ge(m_flag_, ring, cs);
+                    } // the CPU's share is in the mapped rows
                 }
                 stamp(l, 23, grp);
                 if (remote_opt_)   // #578: the helper's rows come back reduced; skip them as well
@@ -2766,6 +2779,30 @@ void Verifier::accumulate_profile_inner(const unsigned long long* stamps) {
     const ModelGeometry& g = *g_;
     const int64_t L = g.n_layers;
     auto at = [&](int64_t l, int i) { return stamps[(size_t) (l * kProfPer + i)]; };
+    if (q4tr::mode() == 2 && q4tr::active()) {
+        auto &z = q4tr::state();
+        for (int64_t l = lb_; l < le_; ++l) {
+            z.l = (int)l;
+            z.g = 0;
+            auto dt = [&](int i, int j) -> q4tr::I {
+                auto a = at(l, i), b = at(l, j);
+                return a && b >= a && b <= at(l, 24) && a >= at(l, 0) ? (q4tr::I)(b - a) : -1;
+            };
+            z.put(10, dt(0, 16), dt(16, 17), dt(17, 18), dt(18, 19), dt(19, 20), dt(20, 21), dt(21, 22), dt(22, 23));
+            z.put(11, dt(23, 24), dt(0, 24), dt(5, 6), dt(12, 13), dt(14, 16), is_qsa_layer(g, l));
+            const auto *u = stamps + L * kProfPer + 4 + 6 * l;
+            auto wait = [&](int i) -> q4tr::I {
+                return u[i] && u[i] >= at(l, 0) && u[i + 1] >= u[i] && u[i + 1] <= at(l, 24)
+                           ? (q4tr::I)(u[i + 1] - u[i])
+                           : -1;
+            };
+            if (wait(0) >= 0 || wait(2) >= 0 || wait(4) >= 0)
+                z.put(12, wait(0), wait(2), wait(4));
+        }
+        z.l = -1;
+        if (le_ == L && at(L, 0) && at(L, 1) >= at(L, 0))
+            z.put(13, at(L, 1) - at(L, 0));
+    }
     // D8: the derived columns below read stamps the hc-read kernels write themselves or the next
     // layer's first.  A slot no kernel stamped is 0 and its unsigned difference wrapped to ~1e19 ns -
     // which is why (gap)/head/hc0 printed ~1e14 ms per window.  A missing or out-of-order stamp now
@@ -2865,6 +2902,7 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
 
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err) {
+    q4tr::Window q4_window(T);
 #if defined(STRATA_GPU_METAL)
     (void) pool;
     (void) user;
@@ -3047,6 +3085,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const Clock::time_point b = Clock::now();
         if (g_trace) trace_ev("RANG", k, l, (int64_t) std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
         VDBG("layer %lld rang\n", (long long) l);
+        if(q4tr::active()){q4tr::state().l=(int)l;q4tr::state().g=grp;}
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && l >= 0 &&
             (size_t) l < adapt_gate_->has.size() && adapt_gate_->has[(size_t) l] != 0 &&
             !adapt_gate_wait((int32_t) l, err)) return false;
@@ -3094,6 +3133,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             ms_host += ms_since(tp);
         }
         if (!(test_stall && k + 1 == steps)) *flag = want;
+        if(q4tr::active()) q4tr::state().put(6,q4tr::ns(a,b),q4tr::ns(b,Clock::now()));
         if (h_bal_ != nullptr) bal_p_[(size_t) ((k / G) * 2 + grp)] = ms_since(b);
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
@@ -3138,8 +3178,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
 #endif
     trace_ev("SYNC", -1, -1, 0);
+    const auto q4_sync=q4tr::active()?q4tr::now():0;
     const cudaError_t se = cudaStreamSynchronize(cs_);
     trace_ev("SYNCED", -1, -1, (int64_t) se);
+    if(q4_sync) {auto& z=q4tr::state();z.l=-1;z.g=0;z.put(7,q4tr::now()-q4_sync);}
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
     if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
@@ -3168,6 +3210,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
         // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
+        q4tr::Span q4_sample(5,T);
         bool judged = false;
         if (sampled && spec_q_ != nullptr && spec_nq_ > 0 && T > 1 && T <= kVerifyMaxT) {
             if (d_spec_ == nullptr &&
@@ -3381,6 +3424,7 @@ namespace { bool g_commit_async = false; }
 void Verifier::set_commit_async(bool on) { g_commit_async = on && std::getenv("STRATA_COMMIT_SYNC") == nullptr; }
 
 bool Verifier::commit(int n_keep, std::string& err) {
+    q4tr::Span q4_commit(3,n_keep);
 #if defined(STRATA_GPU_METAL)
     return strata::metal_engine::window_commit(metal_, n_keep, err);
 #endif
@@ -3440,6 +3484,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
 }
 
 bool Verifier::wait_commit(std::string& err) {
+    q4tr::Span q4_commit_wait(4,0);
 #if defined(STRATA_GPU_METAL)
     (void) err;
     return true;

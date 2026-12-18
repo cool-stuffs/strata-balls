@@ -369,6 +369,8 @@ private:
     // run_split_multi state: mode 3 = gate/up row parts, 4 = down row parts
     ExpertJobMulti* mjobs_ = nullptr;
     int64_t mrows_ = 0;     // rows of the current multi phase across all its experts (n * FF, then n * H)
+    bool snb_weighted_ = false;
+    alignas(64) int snb_cuts_[257] = {};
     int mtasks_ = 1;        // equal row ranges the phase is cut into
     struct SplitBufMulti {
         alignas(64) float ff[MAXT][FF];

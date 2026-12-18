@@ -1,3 +1,4 @@
+#include "strata/core/q4trace.hpp"
 #include "strata/core/logit_bias.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
@@ -2161,13 +2162,16 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
         }
     }
     const bool smt_arm = !topo.is_hybrid;
-    constexpr int kExperts = 2, kTok = 4, kRounds = 10, kBlocks = 3;
+    constexpr int kExperts = 4, kTok = 4, kRounds = 10, kBlocks = 3;
+    const char* mix_env=std::getenv("STRATA_SNB_TUNE");
+    const bool mix=smt_arm && smt.size()==14 && mix_env && !std::strcmp(mix_env,"1");
+    const int ne=mix?4:2;
     const int64_t nl = lay.n_layers;
     std::vector<const uint8_t*> blobs((size_t) nl * kExperts, nullptr);
     bool have = src != nullptr && lay.native && (int64_t) lay.fmt.size() >= nl && nl > 0;
     uint32_t seed = 12345u;
     for (int64_t l = 0; have && l < nl; ++l)
-        for (int j = 0; j < kExperts; ++j) {
+        for (int j = 0; j < ne; ++j) {
             seed = seed * 1664525u + 1013904223u;
             const uint8_t* b = src->blob(l, (int64_t) ((seed >> 8) % (uint32_t) lay.n_expert));
             if (b == nullptr) { have = false; break; }
@@ -2188,11 +2192,11 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
             if (cpu::q2_native_kernels(lay.fmt[(size_t) l].gu_type)) cpu::act_quant_any(x.data(), cpu::H, qact[at]);
             else cpu::native_quant_act(lay.fmt[(size_t) l], x.data(), nact.data() + at * cpu::kNativeActBytes);
         }
-    int n_workers[2] = {0, 0};
+    int n_workers[8] = {0, 0};
     auto block = [&](cpu::PoolAffinity aff, int which) -> double {
         if (smt_arm) {   // which 1 = the smt layout, given to the pool as its core list
-            cpu::set_pool_cores_smt(which == 1);
-            cpu::set_pool_cores(which == 1 ? smt : std::vector<int>{});
+            cpu::set_pool_cores_smt(which != 0);
+            cpu::set_pool_cores(which ? std::vector<int>(smt.begin(),smt.begin()+(mix ? 7+which : (int)smt.size())) : std::vector<int>{});
         }
         cpu::ExpertPool pool(workers, /*pin=*/true, host_works, aff, tasks);
         n_workers[which] = pool.workers();
@@ -2203,9 +2207,11 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
         double ms = 0.0;
         for (int r = -1; r < kRounds; ++r)   // round -1 is not timed: the workers start and the rows are touched
             for (int64_t l = 0; l < nl; ++l) {
-                for (int j = 0; j < kExperts; ++j) {
+                for (int j = 0; j < ne; ++j) {
                     jobs[j].blob = blobs[(size_t) l * kExperts + (size_t) j];
-                    jobs[j].nt = kTok;
+                    // 3 or 4 jobs per layer, ~1.23 rows/job, deterministic on every layout.
+                    const int key=(int)((l*7+j*11+(r+1)*13)%100);
+                    jobs[j].nt = mix ? (key<3?3:key<20?2:1) : kTok;
                     for (int t = 0; t < kTok; ++t) {
                         const size_t at = (size_t) l * kTok + (size_t) t;
                         jobs[j].act[t] = &qact[at];
@@ -2214,7 +2220,7 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
                     }
                 }
                 const Clock::time_point t0 = Clock::now();
-                pool.run_split_multi_native(lay.fmt[(size_t) l], jobs, kExperts);
+                pool.run_split_multi_native(lay.fmt[(size_t) l], jobs, mix ? 3+int((l+r+1)%2) : ne);
                 const Clock::time_point t1 = Clock::now();
                 if (r >= 0) ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
                 while (std::chrono::duration<double, std::micro>(Clock::now() - t1).count() < 150.0) {}
@@ -2222,6 +2228,24 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
         if (host >= 0) cpu::restore_thread_affinity(prev);
         return ms / kRounds;
     };
+    if(mix){
+        double times[8][kBlocks];
+        for(int b=0;b<kBlocks;++b)for(int i=0;i<8;++i){
+            const int c=(b==1?7-i:b==2?(i+4)%8:i);
+            times[c][b]=block(cpu::PoolAffinity::All,c);
+        }
+        double best=1e30;
+        for(int c=0;c<8;++c){
+            std::sort(times[c],times[c]+kBlocks);
+            std::fprintf(stderr,"SNB mix: %d workers median %.3f ms\n",n_workers[c],times[c][1]);
+            best=std::min(best,times[c][1]);
+        }
+        int pick=0;while(pick<7 && times[pick][1]>1.02*best)++pick;
+        cpu::set_pool_cores_smt(pick!=0);
+        cpu::set_pool_cores(pick?std::vector<int>(smt.begin(),smt.begin()+7+pick):std::vector<int>{});
+        std::fprintf(stderr,"SNB mix: selected %d workers (within 2%% of best)\n",n_workers[pick]);
+        return cpu::PoolAffinity::All;
+    }
     double all_ms[kBlocks], p_ms[kBlocks];
     for (int b = 0; b < kBlocks; ++b) {
         all_ms[b] = block(cpu::PoolAffinity::All, 0);
@@ -2236,14 +2260,14 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
         cpu::set_pool_cores(take_smt ? smt : std::vector<int>{});
         std::fprintf(stderr, "strata generate: --pool-affinity measure: %d experts x %d tokens per layer over %lld layers: "
                              "all (%d workers) %.2f ms, smt (%d workers on %s) %.2f ms (medians of %d) -> %s\n",
-                     kExperts, kTok, (long long) nl, n_workers[0], a, n_workers[1], cpu::format_cpu_list(smt).c_str(), p, kBlocks,
+                     ne, kTok, (long long) nl, n_workers[0], a, n_workers[1], cpu::format_cpu_list(smt).c_str(), p, kBlocks,
                      take_smt ? "smt" : "all");
         return cpu::PoolAffinity::All;
     }
     const bool take_p = p <= a * 1.10;
     std::fprintf(stderr, "strata generate: --pool-affinity measure: %d experts x %d tokens per layer over %lld layers: "
                          "all (%d workers) %.2f ms, p-cores (%d workers) %.2f ms (medians of %d) -> %s\n",
-                 kExperts, kTok, (long long) nl, n_workers[0], a, n_workers[1], p, kBlocks, take_p ? "p-cores" : "all");
+                 ne, kTok, (long long) nl, n_workers[0], a, n_workers[1], p, kBlocks, take_p ? "p-cores" : "all");
     return take_p ? cpu::PoolAffinity::PCores : cpu::PoolAffinity::All;
 }
 
@@ -11078,6 +11102,7 @@ int main(int argc, char** argv) {
         // EOF after QUIT used to lock a destroyed mutex (undefined behaviour; an abort on macOS).
         struct StdinShared {
             std::atomic<bool> stop_req{false};
+            bool q4_go=false;  // protected by mu; no commands are consumed by the decoder
             std::mutex mu;
             std::condition_variable cv;
             std::deque<std::string> lines;
@@ -11122,7 +11147,13 @@ int main(int argc, char** argv) {
             };
             while (getline_fd(l)) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
-                if (l == "STOP") { st->stop_req.store(true); continue; }
+                if (l == "STOP" || l == "Q4GO") {
+                    std::lock_guard<std::mutex> lk(st->mu);
+                    if (l == "STOP") st->stop_req.store(true);
+                    else st->q4_go=true;
+                    st->cv.notify_all();
+                    continue;
+                }
                 std::lock_guard<std::mutex> lk(st->mu);
                 st->lines.push_back(l);
                 st->cv.notify_one();
@@ -11333,7 +11364,9 @@ int main(int argc, char** argv) {
         strata::core::pin_sim_report("at READY");
         strata::core::pin_reserve_release_hard();   // the load is over: nothing else needs the headroom
         startup_timeline_say();   // x79 fork: where the startup's seconds went
-        std::printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
+        const char* q4f_env=std::getenv("STRATA_SNB_FENCE");
+        const bool q4f_on=q4f_env && !std::strcmp(q4f_env,"1") && o.prompt_cache>0;
+        std::printf("READY %lld stop%s\n", (long long) o.max_context,q4f_on ? " q4fence" : "");   // "stop": this engine honours STOP
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -12475,6 +12508,7 @@ int main(int argc, char** argv) {
             // parked after it.  It still resumes from a checkpoint it matches, and still saves the system-prompt root
             // when that reaches --prompt-cache-root.  Absent = checkpointed as before.
             int req_ckpt = 1;
+            long long q4_fence=0;
             // pin=N: the first N prompt tokens are a shared read-only prefix (a long document that many short queries
             // follow).  The prompt is read in two parts at N, the checkpoint there is PINNED (retention never evicts it,
             // a parked conversation holding it stays parked) and a later request that resumes from it does not park the
@@ -12504,6 +12538,7 @@ int main(int argc, char** argv) {
                     const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
                     if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
+                    else if (key == "q4fence" && q4f_on) q4_fence=std::strtoll(tok.c_str()+eq+1,nullptr,10);
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
                     else if (key == "temperature") req_temperature = fv;
@@ -15047,6 +15082,8 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata pipeline calibration (p_on decile: on/scored):%s\n", cal.c_str());
                 }
             }
+            q4tr::I q4prev=0, q4auto=0, q4join=0;
+            const auto q4clock=[]()->q4tr::I{return q4tr::mode()?q4tr::now():0;};
             while (!pl_ran && !cancelled && produced_n < max_new) {
                 int T = use_mtp ? S_mtp : 1;   // no --mtp: one token a round unless a lookup draft fires
                 policy.set_context(p);
@@ -15086,6 +15123,14 @@ int main(int argc, char** argv) {
                         chain_n = policy.chain(T, p_mtp, chain_n, cm);
                     }
                 }
+                if (first_window && (!req_ckpt || q4_fence<1 || q4_fence>=max_new)) q4_fence=0;
+                // A budget is a soft boundary, NOT a stop condition. Limit speculative
+                // width only when crossing it. Merge rows are prompt inputs, not drafts.
+                if (q4_fence>produced_n && !merged) {
+                    const auto left=q4_fence-produced_n;
+                    if (T>left) T=(int)left;
+                    if (T+chain_n>left) chain_n=(int)left-T;
+                }
                 const int T_mtp = T;
                 T += chain_n;
                 const bool timed_round = !first_window;
@@ -15106,6 +15151,7 @@ int main(int argc, char** argv) {
                 const Clock::time_point taw0 = Clock::now();
                 const bool asw_skip = first_window || merged;   // the session's tier choice counts steady decode windows only
                 double asw_wait_ms = 0;
+                const auto q4apply=q4clock();
                 if (adapt_nowait()) apply_pending(false);
                 else if (aov && !pending.empty() && !aflipped) {
                     // 0.1.43 STRATA_ADAPT_OVERLAP: the tables take the swaps now, exactly where the wait would have ended;
@@ -15123,6 +15169,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 else if (pending.empty() || ++pending_age >= adapt_lag()) apply_pending(true);
+                const auto q4ram=q4clock();
                 // STRATA_RAM_ADAPT=<n> (opt-in, the resident RAM mode on one GPU): the RAM copy is chosen once, at
                 // start, so an expert it does not hold is read from the file every time the conversation routes to
                 // it.  With this, before a window and while no adaptive round is in flight, up to n experts the windows
@@ -15230,12 +15277,14 @@ int main(int argc, char** argv) {
                     if ((int) swaps.size() > ram_adapt_n) swaps.resize((size_t) ram_adapt_n);
                     for (const RamSwap& x : swaps) src.replace_resident(x.layer, x.in, x.out);
                 }
+                const auto q4tick=q4clock();
                 if (!adapt_tick(false)) {   // --adapt-async: the round in flight moves on a step when it can
                     std::printf("ERR an adaptive refill failed\n");
                     return 1;
                 }
                 asw_wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - taw0).count();
                 dt_adapt_wait += asw_wait_ms;
+                const auto q4hist=q4clock();
                 if (hist_n > 0) {
                     // the tails the penalties count over, ONE PER ROW: the tokens the state has consumed, the
                     // fed-back head `x` (it joins `consumed` only after this window commits), then the drafts
@@ -15247,6 +15296,7 @@ int main(int argc, char** argv) {
                     cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
                                cudaMemcpyHostToDevice);
                 }
+                const auto q4kv=q4clock();
                 // the elastic K/V: the window's cells and the drafter's beyond them
                 if (kvg.on && p + T + 64 > kvg.cells &&
                     !kvg_ensure(p + T + 64, adapt_quiesce)) {
@@ -15254,6 +15304,12 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 tr("window", p, T);
+                if(q4tr::mode() && q4prev){
+                    const auto q4now=q4clock();
+                    q4tr::Row q4row{q4prev,16,T,-1,0,{q4auto-q4prev,q4join-q4auto,q4apply-q4join,
+                        q4ram-q4apply,q4tick-q4ram,q4hist-q4tick,q4kv-q4hist,q4now-q4kv}};
+                    q4tr::sink().write(&q4row,1);
+                }
                 const Clock::time_point tw0 = Clock::now();
                 // STRATA_SPEC_PROB: the MTP drafts' distributions q, judged by rejection sampling (core/spec_prob.hpp);
                 // a suffix window and the lookup chain's tail are point masses and keep the exact-match rule
@@ -15333,6 +15389,20 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
+                // Let Python inspect the last emitted token before speculating past it.
+                // STOP wakes the regular cancellation path. GO means a natural answer,
+                // partial UTF-8 or an unfinished parser tag. No new token is fabricated.
+                if(q4_fence && produced_n==q4_fence && !eos && !stop_req.load()) {
+                    q4_fence=0;
+                    std::unique_lock<std::mutex> guard(in_mu);
+                    in_shared->q4_go=false;
+                    guard.unlock();
+                    std::printf("Q4FENCE\n"); std::fflush(stdout);
+                    guard.lock();
+                    in_cv.wait_for(guard,std::chrono::milliseconds(300),[&]{
+                        return stop_req.load() || in_shared->q4_go || in_eof || !in_lines.empty();
+                    });
+                }
                 const Clock::time_point tw2 = Clock::now();
                 // coupled drafts with penalties: the next window's row-0 history (`consumed` holds this window's
                 // commit, outv[a] is its row 0) - the drafts extend it on the device as the verify rows will
@@ -15346,7 +15416,9 @@ int main(int argc, char** argv) {
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
                 }
+                const auto q4auto0=q4clock();
                 pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
+                const auto q4join0=q4clock();
                 if (adapt_thr.joinable()) {
                     const Clock::time_point taj0 = Clock::now();
                     adapt_thr.join();
@@ -15354,6 +15426,7 @@ int main(int argc, char** argv) {
                     dt_adapt_join += asw_join;
                     asw_wait_ms += asw_join;
                 }
+                q4prev=q4auto0; q4auto=q4join0; q4join=q4clock();
                 if (!adapt_ok) {
                     std::printf("ERR an adaptive refill failed\n");
                     return 1;

@@ -15,6 +15,10 @@
 
 #include "ggml.h"
 #include "ggml-cpu.h"
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__FAST_MATH__)
+#include "snb_k.hpp"
+#define STRATA_SNB_NATIVE 1
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -146,6 +150,13 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         err = "native experts: activation larger than the pool's buffers";
         return false;
     }
+#ifdef STRATA_SNB_NATIVE
+    if (snbk::mode() && cpu_avx1_ok() && !cpu_avx2_ok() && !f.tail_off &&
+        __builtin_cpu_supports("sse4.1") && __builtin_cpu_supports("ssse3")) {
+        snbk::setup(gu_type, f.gu_act, (int)n_embd, f.gu_row);
+        snbk::setup(d_type, f.d_act, (int)n_ff, f.d_row);
+    }
+#endif
     return true;
 }
 
@@ -305,6 +316,20 @@ int native_gu_mt_min(int gu_type) {
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+#ifdef STRATA_SNB_NATIVE
+    if (!f.tail_off && (f.gu_type == GGML_TYPE_Q5_K || f.gu_type == GGML_TYPE_Q6_K)) {
+        const int width = (int)f.n_embd;
+        const int choices = snbk::select(f.gu_type, f.gu_act, width, f.gu_row);
+        if ((choices & 1) || ((choices & 2) && nt >= 2) || ((choices >> 3) && nt == 1)) {
+            const auto ref = traits(f.gu_type)->vec_dot;
+            if (f.gu_type == GGML_TYPE_Q5_K)
+                snbk::rows<5, true>(blob, f.gu_row, f.up_off, width, act, nt, ff, r0, r1, choices, ref);
+            else
+                snbk::rows<6, true>(blob, f.gu_row, f.up_off, width, act, nt, ff, r0, r1, choices, ref);
+            return;
+        }
+    }
+#endif
     // the multi-token kernels decode the weights once for all tokens: 2.0-2.4x ggml-cpu at three tokens, no faster
     // at one (all are bound by the codebook lookups, ~5 GB/s per core), measured by native_expert_parity.  AVX-512
     // first, then the AVX-2 one (Zen 2/3, Intel 12th-14th gen).  STRATA_NO_IQ512 drops an AVX-512 CPU to the
@@ -436,6 +461,20 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
+#ifdef STRATA_SNB_NATIVE
+    if (!f.tail_off && (f.d_type == GGML_TYPE_Q5_K || f.d_type == GGML_TYPE_Q6_K)) {
+        const int width = (int)f.n_ff;
+        const int choices = snbk::select(f.d_type, f.d_act, width, f.d_row);
+        if ((choices & 1) || ((choices & 2) && nt >= 2) || ((choices >> 3) && nt == 1)) {
+            const auto ref = traits(f.d_type)->vec_dot;
+            if (f.d_type == GGML_TYPE_Q5_K)
+                snbk::rows<5, false>(blob + f.down_off, f.d_row, 0, width, hq, nt, out, r0, r1, choices, ref);
+            else
+                snbk::rows<6, false>(blob + f.down_off, f.d_row, 0, width, hq, nt, out, r0, r1, choices, ref);
+            return;
+        }
+    }
+#endif
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles and absolutises the weights once per
     // block instead of once per token; ggml-cpu's dot is single-token.  STRATA_NO_IQ4NL falls back to it.
     static const bool iq4nl_mt = std::getenv("STRATA_NO_IQ4NL") == nullptr;

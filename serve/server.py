@@ -1079,6 +1079,7 @@ class StrataEngine:
                 f = line.split()
                 self.max_context = int(f[1])
                 self.can_stop = "stop" in f[2:]
+                self.q4fence = self.can_stop and "q4fence" in f[2:]
                 break
         loading.set()
         tui_events.emit(f"READY {self.max_context}" if self.max_context > 0 else "LOADFAIL")
@@ -2203,7 +2204,7 @@ class StrataEngine:
                          "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
         return view
 
-    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, *, q4fence=0):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
         has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
@@ -2218,6 +2219,8 @@ class StrataEngine:
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        if q4fence and getattr(self,"q4fence",False) and not embeddings:
+            head += f" q4fence={int(q4fence)}"
         tui_events.emit(f"REQ {len(ids)}")
         try:
             self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
@@ -2271,6 +2274,11 @@ class StrataEngine:
                     if cancel.is_set():
                         return
                     yield int(line[2:])
+                elif line.strip() == "Q4FENCE":
+                    if cancel.is_set():
+                        return
+                    self.proc.stdin.write("Q4GO\n")
+                    self.proc.stdin.flush()
                 elif line.startswith("PP "):
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
@@ -5280,8 +5288,13 @@ class Service:
                     while True:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
-                        gen = self.engine.generate(prompt, max_new - n, sampling, cancel, embeddings=emb) if emb \
-                            else self.engine.generate(prompt, max_new - n, sampling, cancel)
+                        fence = (budget if budget and not n and not emb and not par and not force
+                                 and getattr(self.engine, "q4fence", False)
+                                 and (sampling or {}).get("strata_checkpoint") is not False else 0)
+                        extra_args = {"embeddings": emb} if emb else ({"q4fence": fence} if fence else {})
+                        gen = self.engine.generate(prompt, max_new - n, sampling, cancel, **extra_args)
+                        q4_start = time.monotonic()
+                        q4_first = None
                         recover_prompt = None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
@@ -5299,6 +5312,8 @@ class Service:
                                     yield "ping", None
                                     continue
                                 n += 1
+                                if q4_first is None:
+                                    q4_first = time.monotonic()
                                 if first_engine_token_s is None:
                                     first_engine_token_s = round(time.perf_counter() - waiting, 3)
                                     with self.status_lock:
@@ -5387,6 +5402,7 @@ class Service:
                             raise
                         finally:
                             try:
+                                q4_close = time.monotonic()
                                 gen.close()             # STOP+drain to THIS request's DONE while still holding the
                                 #                         fifo, so a stop-token break can't leave the shared engine
                                 #                         queue mid-drain for the next request to read as its own DONE
@@ -5398,6 +5414,12 @@ class Service:
                             segment_done = getattr(self.engine, "last", None)
                             if segment_done is not None and segment_done is not segment_before:
                                 segments.append(dict(segment_done))
+                                if getattr(self.engine,"q4fence",False):
+                                    print(f"[Q4SEG] pass={len(segments)} fence={fence} wrap={int(wrap)} "
+                                          f"first_ms={1000*((q4_first or q4_close)-q4_start):.2f} "
+                                          f"drain_ms={1000*(time.monotonic()-q4_close):.2f} "
+                                          f"prompt={len(prompt)} reused={segment_done.get('reused',-1)} "
+                                          f"generated={segment_done.get('generated',-1)} received={len(seg)}", flush=True)
                         if nonfinite and not cancel.is_set():
                             # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt
                             # from token 0.  Nothing sent yet: the same request once more, unseen by the client

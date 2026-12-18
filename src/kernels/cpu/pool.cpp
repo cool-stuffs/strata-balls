@@ -1,3 +1,4 @@
+#include "strata/core/q4trace.hpp"
 // src/kernels/cpu/pool.cpp - P2.S3: the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/core/progress.hpp"
@@ -6,6 +7,7 @@
 #include "strata/kernels/cpu/numa_pool.hpp"
 
 #include <algorithm>
+#include "snb_plan.hpp"
 #include <atomic>
 #include <cmath>
 #include <chrono>
@@ -1220,7 +1222,8 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 const NodeSync& ns = nsync_[(size_t) s];
                 R = ns.rows; T = ns.tasks; h = ns.h; row0 = ns.row0; j = ci - ns.base;
             }
-            const int64_t g0 = R * j / T, g1 = R * (j + 1) / T;
+            const int64_t g0 = snb_weighted_ ? snb_cuts_[j] : R * j / T;
+            const int64_t g1 = snb_weighted_ ? snb_cuts_[j+1] : R * (j + 1) / T;
             for (int64_t g = g0; g < g1;) {
                 const int e = (int) (g / h), l0 = (int) (g % h);
                 const int l1 = (int) std::min<int64_t>(h, l0 + (g1 - g));
@@ -1289,13 +1292,21 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
 }
 
 void ExpertPool::run_phase(int mode, int n_tasks) {
+    const bool qt=q4tr::active();
+    const auto tm=[&](){return qt?q4tr::now():0;};
+    auto qa=tm();
     wait_parked("before a phase");
+    auto q1=tm();
     mode_ = mode;
     njobs_ = n_tasks;
     const uint32_t e = begin_batch(n_tasks);
+    auto q4=tm();
     if (host_works_) drain(-1, host_scratch_, e);
+    auto q5=tm();
     wait_done(n_tasks);
+    auto q6=tm();
     wait_parked("after a phase");
+    if(qt)q4tr::state().put(9,q1-qa,q4-q1,q5-q4,q6-q5,tm()-q6,mode,n_tasks);
     // Each slice's stamp is stored after its last `done` increment, so `wait_done` can return before it lands; the
     // thread that stored it has parked again since (it left the park to claim), and that re-park is what the wait
     // above acquired.  So the stamps are read here, not in `wait_done`.
@@ -1370,6 +1381,9 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
     if (n <= 0) return;
     const auto t0 = std::chrono::steady_clock::now();
+    static const bool weighted=[] { const char* v=std::getenv("STRATA_SNB_BALANCE"); return v && v[0]=='1'; }();
+    const bool use_weights = weighted && numa_n_ == 0 &&
+        (f.gu_type == 13 || f.gu_type == 14) && (f.d_type == 13 || f.d_type == 14);
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
@@ -1378,6 +1392,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         mrows_ = (int64_t) nb * f.n_ff;
         mtasks_ = numa_n_ > 0 ? numa_plan_phase((int) f.n_ff, nb) : phase_tasks(mrows_);
         const auto a = std::chrono::steady_clock::now();
+        snb_weighted_ = use_weights && snbplan::split(snb_cuts_, mtasks_, (int)f.n_ff, mjobs_, nb);
         run_phase(5, mtasks_);
         const auto b = std::chrono::steady_clock::now();
         for (int e = 0; e < nb; ++e)
@@ -1387,9 +1402,14 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const auto c = std::chrono::steady_clock::now();
         mrows_ = (int64_t) nb * f.n_embd;
         mtasks_ = numa_n_ > 0 ? numa_plan_phase((int) f.n_embd, nb) : phase_tasks(mrows_);
+        snb_weighted_ = use_weights && snbplan::split(snb_cuts_, mtasks_, (int)f.n_embd, mjobs_, nb);
         run_phase(6, mtasks_);
         const auto d = std::chrono::steady_clock::now();
         ms_multi_gu += std::chrono::duration<double, std::milli>(b - a).count();
+        if(q4tr::active()) {
+            int rows=0;for(int i=0;i<nb;++i)rows+=mjobs_[i].nt;
+            q4tr::state().put(14,q4tr::ns(a,b),q4tr::ns(b,c),q4tr::ns(c,d),nb,rows);
+        }
         ms_multi_q += std::chrono::duration<double, std::milli>(c - b).count();
         ms_multi_down += std::chrono::duration<double, std::milli>(d - c).count();
     }

@@ -1,3 +1,4 @@
+#include "strata/core/q4trace.hpp"
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
 #include "strata/core/foresight_swap.hpp"
@@ -5158,6 +5159,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             const auto w0 = std::chrono::steady_clock::now();
             (void) d.src->wait_landed(d.layers, miss.data(), (int64_t) miss.size(), mstate.data());
             d.ms_cold_wait += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
+            if(q4tr::active())q4tr::state().put(15,q4tr::ns(w0,std::chrono::steady_clock::now()));
         }
     }
     }
@@ -5203,6 +5205,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.ms_plan += ms(c0, c1);
     d.ms_actq += ms(c1, c2);
     d.ms_jobs += ms(c2, c3);
+    if(q4tr::active()) q4tr::state().put(8,q4tr::ns(c0,c1),q4tr::ns(c1,c2),q4tr::ns(c2,c3),q4tr::ns(c3,c4),njobs,npend);
     d.ms_run += ms(c3, c4);
     for (int64_t i = 0; i < n_tok * k; ++i) {
         const int64_t e = ids[i];
@@ -5978,9 +5981,33 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             std::ifstream f(path, std::ios::binary | std::ios::ate);
             if (f) have = (uint64_t) f.tellg();
         }
-        if (have == file_bytes) {
+        bool snb_tail = false;
+#if defined(__linux__)
+        const char* snb = std::getenv("STRATA_SNB_MAP");
+        snb_tail = snb && snb[0]=='1' && arena_mlock_on() && have==want &&
+                   want==23571988480ULL && blob==2301952 && sysconf(_SC_PAGESIZE)==4096 &&
+                   shared_arena_file.empty() && lay.native;
+        if (snb && snb[0]=='1') std::fprintf(stderr,"SNBMap: have=%llu want=%llu padded=%llu tail=%d\n",
+            (unsigned long long)have,(unsigned long long)want,(unsigned long long)file_bytes,int(snb_tail));
+#endif
+        if (have == file_bytes || snb_tail) {
             const int fd = ::open(path.c_str(), O_RDONLY);
-            void* v = fd >= 0 ? mmap(nullptr, (size_t) file_bytes, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+            void* v = MAP_FAILED;
+#if defined(__linux__)
+            if (snb_tail && fd>=0) {
+                // MAP_FIXED replaces only the page-aligned prefix of our own reservation.
+                v=mmap(nullptr,file_bytes,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+                if (v!=MAP_FAILED) {
+                    auto* tail=static_cast<unsigned char*>(v)+want;
+                    if (mprotect(tail,(size_t)blob,PROT_READ|PROT_WRITE)==0) std::memset(tail,0,(size_t)blob);
+                    if (mprotect(tail,(size_t)blob,PROT_READ)!=0 ||
+                        mmap(v,want,PROT_READ,MAP_SHARED|MAP_FIXED,fd,0)==MAP_FAILED) {
+                        munmap(v,file_bytes); v=MAP_FAILED;
+                    }
+                }
+            } else
+#endif
+            if (fd>=0) v=mmap(nullptr,(size_t)file_bytes,PROT_READ,MAP_SHARED,fd,0);
             if (fd >= 0) ::close(fd);
             if (v == MAP_FAILED) { err = "ArenaExpertSource: mmap of " + path + " failed"; return false; }
             map_ = v;
@@ -5999,8 +6026,14 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
 #if defined(__linux__)
             if (arena_mlock_on()) lock_map(path);   // x79 fork: locked + registered, like the pinned arena
 #endif
-            record_inputs(path, gguf_, lay, from_gguf);   // session files: the mapped experts.bin is a model input
-            return true;
+            if (snb_tail && !map_registered_) {
+                std::fprintf(stderr,"SNBMap: GPU registration unavailable, falling back to original loader: %s\n",note_.c_str());
+                munmap(map_,map_bytes_); map_=nullptr; base_=nullptr; map_bytes_=0; map_locked_=false;
+                note_.clear();
+            } else {
+                record_inputs(path, gguf_, lay, from_gguf);
+                return true;
+            }
         }
     }
 #endif
