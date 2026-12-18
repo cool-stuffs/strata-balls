@@ -46,10 +46,15 @@ namespace {
 // the GPU architectures ggml-hip printed while it started ("  Device 0: ..., gfx1201:sramecc-:xnack- (0x1201), ...")
 std::vector<std::string> g_gfx;
 
+static bool vb_cpu = false;
 void quiet_log(ggml_log_level level, const char* text, void*) {
     if (level == GGML_LOG_LEVEL_INFO && std::strstr(text, "Device ") != nullptr) {
         const std::string gfx = strata_gfx_in(text);
         if (!gfx.empty()) g_gfx.push_back(gfx);
+    }
+    if (std::strstr(text,"CLIP using ")) {
+        std::fputs(text,stderr);
+        if (std::strstr(text,"CLIP using CPU backend")) vb_cpu=true;
     }
     if (level >= GGML_LOG_LEVEL_WARN) std::fputs(text, stderr);
 }
@@ -141,6 +146,19 @@ int main(int argc, char** argv) {
     llama_log_set(quiet_log, nullptr);
     mtmd_helper_log_set(quiet_log, nullptr);
     llama_backend_init();
+    const bool vb = gpu && std::getenv("STRATA_VB_READER") != nullptr;
+    if (vb) {
+        bool found=false;
+        for (size_t i=0;i<ggml_backend_dev_count();++i) {
+            auto dev=ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(dev)==GGML_BACKEND_DEVICE_TYPE_GPU &&
+                std::strstr(ggml_backend_dev_name(dev),"CUDA")) {
+                std::fprintf(stderr,"[VB] device=%s %s\n",ggml_backend_dev_name(dev),ggml_backend_dev_description(dev));
+                found=true;
+            }
+        }
+        if(!found){std::puts("ERR VisionBoost: CUDA backend unavailable");return 3;}
+    }
 #if defined(STRATA_VISION_HIP) || defined(STRATA_VISION_SYCL)
 #ifdef STRATA_VISION_SYCL
 #define STRATA_VISION_BUILT_FOR "Intel GPUs"
@@ -229,6 +247,7 @@ int main(int argc, char** argv) {
     if (max_tokens > 0) cp.image_max_tokens = max_tokens;
     if (min_tokens > 0) cp.image_min_tokens = min_tokens;
     mtmd_context* ctx = mtmd_init_from_file(mmproj.c_str(), text, cp);
+    if(vb && vb_cpu){std::puts("ERR VisionBoost: MTMD selected CPU");return 3;}
     if (!ctx || !mtmd_support_vision(ctx)) {
         std::printf("ERR cannot load the vision encoder %s\n", mmproj.c_str());
         std::fflush(stdout);
@@ -253,6 +272,8 @@ int main(int argc, char** argv) {
     // On the CPU there is no VRAM to reserve, and the warm-up would only delay the engine's start by one encode
     // (~6 s at 1,024 tokens).
     if (!gpu) std::fprintf(stderr, "strata-vision: on the CPU, %d threads, no warm-up\n", threads);
+    else if(vb && !std::getenv("STRATA_VB_WARMUP"))
+        std::fprintf(stderr,"[VB] no synthetic full-image warmup; first image allocates workspace\n");
     else {
         const auto warm_t0 = std::chrono::steady_clock::now();
         const uint32_t side = 2048;
@@ -305,8 +326,12 @@ int main(int argc, char** argv) {
             if (mtmd_input_chunk_get_type(ch) == MTMD_INPUT_CHUNK_TYPE_IMAGE) ichunk = ch;
         }
         if (err.empty() && !ichunk) err = "no image chunk";
+        const auto vb_pre = std::chrono::steady_clock::now();
         if (err.empty() && mtmd_encode_chunk(ctx, ichunk) != 0) err = "the vision encoder failed";
         if (err.empty()) {
+            if (vb) std::fprintf(stderr,"[VB] preprocess_ms=%.1f encoder_ms=%.1f\n",
+                std::chrono::duration<double,std::milli>(vb_pre-t0).count(),
+                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-vb_pre).count());
             const mtmd_image_tokens* it = mtmd_input_chunk_get_tokens_image(ichunk);
             const int n = (int) mtmd_input_chunk_get_n_tokens(ichunk);
             // the grid from the decoder positions (nx/ny getters are deprecated): x and y of the last token

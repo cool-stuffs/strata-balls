@@ -157,9 +157,9 @@ template<int Q> SNB_INLINE void prepare(Prepared& a, const B* y){
         else {a.bs[2*k]=u;a.bs[2*k+1]=v;}
     }
 }
-template<int Q> SNB_INLINE float fixed_dot(const B*x,const B* y,const Prepared& a){
+template<int Q,bool Packed=false> SNB_INLINE float fixed_dot(const B*x,const B* y,const Prepared& a){
     __m256 acc=_mm256_setzero_ps();float corr=0;
-    for(int k=0;k<(Q==5?8:2);++k,x+=Q==5?176:210,y+=292){
+    for(int k=0;k<(Q==5?8:2);++k,x+=Q==5?176:210,y+=Packed?256:292){
         const B* py[]={y};Partial<1> v{};
         if constexpr(Q==5){
             V z=load(x+4),t=_mm_srli_si128(z,8);
@@ -183,22 +183,27 @@ template<int Q> SNB_INLINE float fixed_dot(const B*x,const B* y,const Prepared& 
     if constexpr(Q==5)return reduce(acc)+corr;
     return reduce(acc);
 }
-template<int Q,int Tile> SNB_FN inline void single(const B*base,size_t up,const void*act,float*out,int first,int last){
+template<int Q,int Tile,bool Packed=false> SNB_FN inline void single(const B*base,size_t up,const void*act,float*out,int first,int last){
     const auto*y=(const B*)act;Prepared a;prepare<Q>(a,y);
+    alignas(64) B compact[64+(Q==5?2048:512)];
+    if constexpr(Packed){
+        for(int b=0;b<(Q==5?8:2);++b) std::memcpy(compact+64+b*256,y+4+b*292,256);
+        y=compact+60; // step() addresses payload at +4
+    }
     constexpr int stride=Q==5?1408:420;
     int r=first;
     for(;r+Tile<=last;r+=Tile){
         float g[Tile],u[Tile];
-        for(int j=0;j<Tile;j++)g[j]=fixed_dot<Q>(base+size_t(r+j)*stride,y,a);
-        if constexpr(Q==5)for(int j=0;j<Tile;j++)u[j]=fixed_dot<Q>(base+up+size_t(r+j)*stride,y,a);
+        for(int j=0;j<Tile;j++)g[j]=fixed_dot<Q,Packed>(base+size_t(r+j)*stride,y,a);
+        if constexpr(Q==5)for(int j=0;j<Tile;j++)u[j]=fixed_dot<Q,Packed>(base+up+size_t(r+j)*stride,y,a);
         for(int j=0;j<Tile;j++){
             if constexpr(Q==5)out[r+j]=(g[j]/(1.f+std::exp(-g[j])))*u[j];
             else out[r+j]=g[j];
         }
     }
     for(;r<last;r++){
-        auto x=base+size_t(r)*stride;float g=fixed_dot<Q>(x,y,a);
-        if constexpr(Q==5)out[r]=(g/(1.f+std::exp(-g)))*fixed_dot<Q>(x+up,y,a);
+        auto x=base+size_t(r)*stride;float g=fixed_dot<Q,Packed>(x,y,a);
+        if constexpr(Q==5)out[r]=(g/(1.f+std::exp(-g)))*fixed_dot<Q,Packed>(x+up,y,a);
         else out[r]=g;
     }
 }
@@ -312,6 +317,7 @@ inline int calibrate(int q, int n, ggml_vec_dot_t ref, int rounds = 1) {
     return mask;
 }
 inline int choose_tile(int q,int n,int mask,ggml_vec_dot_t ref);
+template<int Q> inline int tune6(int mask,ggml_vec_dot_t ref);
 inline void setup(int id, int act, int n, size_t stride) {
     int q = type(id);
     if (!mode() || act != GGML_TYPE_Q8_K || !fits(q, n, stride))
@@ -326,7 +332,11 @@ inline void setup(int id, int act, int n, size_t stride) {
         const int mask=calibrate(q,n,traits->vec_dot);
         const char* v=std::getenv("STRATA_SNB_V2");
         const int tile=v && !std::strcmp(v,"1") ? choose_tile(q,n,mask,traits->vec_dot):0;
-        x.store(4 | mask | (tile<<3),std::memory_order_release);
+        int choice=mask|(tile<<3);
+        const char* v6=std::getenv("STRATA_SNB_KERNEL6");
+        if(v6 && !std::strcmp(v6,"auto") && n==(q==5?2048:512) && (mask&2))
+            choice|=q==5?tune6<5>(choice,traits->vec_dot):tune6<6>(choice,traits->vec_dot);
+        x.store(4|choice,std::memory_order_release);
     }
 }
 inline int select(int id, int act, int n, size_t stride) {
@@ -339,6 +349,25 @@ template <int Q, bool GU>
 SNB_FN inline void rows(const B *base, size_t stride, size_t up, int n, const void *const *act, int nt,
                         float *const *out, int r0, int r1, int mask, ggml_vec_dot_t ref) {
     if constexpr ((Q==5 && GU) || (Q==6 && !GU)){
+        if(n==(Q==5?2048:512) && nt==1 && (mask&64) && r1-r0>=16){
+            if constexpr(Q==5) single<5,4,true>(base,up,act[0],out[0],r0,r1);
+            else single<6,1,true>(base,up,act[0],out[0],r0,r1);
+            return;
+        }
+        if((nt==3 && (mask&128)) || (nt==4 && (mask&256))){
+            for(int r=r0;r<r1;++r){
+                const auto* x=base+size_t(r)*stride;
+                float g[4],u[4];
+                if(nt==3){dot<Q,3>(x,act,n,g);if constexpr(GU)dot<Q,3>(x+up,act,n,u);}
+                else {dot<Q,4>(x,act,n,g);if constexpr(GU)dot<Q,4>(x+up,act,n,u);}
+                for(int t=0;t<nt;++t){
+                    if constexpr(GU)out[t][r]=(g[t]/(1.f+std::exp(-g[t])))*u[t];
+                    else out[t][r]=g[t];
+                }
+            }
+            return;
+        }
+        mask&=63;
         if(nt==1 && (mask>>3) && n==(Q==5?2048:512)){
             if((mask>>3)==1)single<Q,1>(base,up,act[0],out[0],r0,r1);
             else if((mask>>3)==2)single<Q,2>(base,up,act[0],out[0],r0,r1);
@@ -413,6 +442,32 @@ inline int choose_tile(int q,int n,int mask,ggml_vec_dot_t ref){
         std::fprintf(stderr,"SNB2 Q%d N=%d tile=%d vs v1 %.3fx\n",q,n,tile,ratio[4]);
     }
     std::fprintf(stderr,"SNB2 Q%d N=%d selected tile=%d (0=v1)\n",q,n,pick);return pick;
+}
+template<int Q> inline int tune6(int mask,ggml_vec_dot_t ref){
+    constexpr int n=Q==5?2048:512,R=96,stride=Q==5?1408:420,up=R*stride;
+    auto wt=ggml_get_type_traits(Q==5?GGML_TYPE_Q5_K:GGML_TYPE_Q6_K);
+    auto ac=ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
+    if(!wt || !wt->from_float_ref || !ac || !ac->from_float)return 0;
+    std::vector<B>w(up*2);std::vector<float>f(n);
+    alignas(64) B y[4][4096];const void*act[4];float dst[4][R],gold[4][R];float* out[4];
+    uint32_t z=77;auto fill=[&](){for(auto&v:f){z=z*1664525u+1013904223u;v=float(int(z>>16)-32768)/262144.f;}};
+    for(int i=0;i<2*R;++i){fill();wt->from_float_ref(f.data(),w.data()+i*stride,n);}
+    for(int t=0;t<4;++t){fill();ac->from_float(f.data(),y[t],n);act[t]=y[t];out[t]=dst[t];}
+    int picked=0;
+    for(int nt:{1,3,4}){
+        const int bit=nt==1?64:nt==3?128:256;
+        auto run=[&](int m){
+            for(int r=0;r<R;r+=32)rows<Q,Q==5>(w.data(),stride,Q==5?up:0,n,act,nt,out,r,r+32,m,ref);
+            __asm__ __volatile__("" : : "r"(dst) : "memory");
+        };
+        run(0);std::memcpy(gold,dst,nt*sizeof(dst[0]));run(mask|bit);
+        if(std::memcmp(gold,dst,nt*sizeof(dst[0]))){std::fprintf(stderr,"SNB6 Q%d nt=%d REJECT\n",Q,nt);continue;}
+        auto timeit=[&](int m){auto a=std::chrono::steady_clock::now();for(int j=0;j<3;++j)run(m);return double(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-a).count());};
+        double ratio[9];for(int j=0;j<9;++j){double a=timeit(j%2?mask:mask|bit);double b=timeit(j%2?mask|bit:mask);ratio[j]=j%2?a/b:b/a;}
+        std::sort(ratio,ratio+9);if(ratio[4]>=1.03)picked|=bit;
+        std::fprintf(stderr,"SNB6 Q%d nt=%d exact median %.3fx %s\n",Q,nt,ratio[4],picked&bit?"enabled":"old");
+    }
+    return picked;
 }
 #undef SNB_FN
 #undef SNB_INLINE

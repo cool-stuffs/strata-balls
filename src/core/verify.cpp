@@ -1,3 +1,4 @@
+#include "strata/kernels/hc8.hpp"
 #include "strata/core/q4trace.hpp"
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
 #include "strata/core/batch_rows.hpp"
@@ -1247,7 +1248,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         // the previous layer's FFN write, folded into this layer's first read (a control vector after it has
         // already applied it)
-        bool pending = l > 0 && !cvec().covers(l - 1);
+        bool pending = !hc8::enabled && l > 0 && !cvec().covers(l - 1);
         if (l == 1 && ple_on) {
             if (grp == 0) {
                 if (ar_on()) wait_flag_ge(m_flag_, 1, cs);
@@ -1302,10 +1303,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const char* e = std::getenv("STRATA_DF_PLE");
                 return e != nullptr && std::atoi(e) != 0;
             }();
-            const bool ple_post = ple_batch_kv && ple_post_env && !batch_rec_;
+            const bool ple_post = !hc8::enabled && ple_batch_kv && ple_post_env && !batch_rec_;
             // #783 PR-g (stuchapin909): the window's residual writes in one launch (STRATA_NO_MULTI_GR=1: per token)
             const bool multi_write = !ple_post && dec_batch && !g_no_multi_gr && n > 1;
-            if (multi_write) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
+            if (!hc8::enabled && multi_write) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
             if (ple_post) {
                 float* qn = parts_ + (size_t) tb * K * N;           // n x 10240 (K * N = 25600 per row)
                 float* gated = hit_out_ + (size_t) tb * K * N;      // n x 10240
@@ -1325,7 +1326,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             } else
             for (int t = tb; t < te; ++t) {
                 if (batched) { pw.pre_key = ple_key_ + (size_t) t * NG_HC_DIM; pw.pre_value = ple_val_ + t * N; }
-                if (!multi_write) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
+                if (!hc8::enabled && !multi_write) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
                 PleOut po;
                 po.normalized = normalized;
                 po.result = Rt(t);
@@ -1919,7 +1920,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             return false;
         }
         stamp(l, 16, grp);
-        const bool q8_ffn = gr_read_group(1, true, inj_, inj2_);   // true: nat_xq_ holds the MoE input's q8_1 (STRATA_QFUSE)
+        if(hc8::enabled){
+            gr_write_multi(Rt(tb),bo_+tb*N,inj_+tb*HC,gs,Rt(tb),n,cs);
+            hc8::project(Rt(tb),2*l,n,cs);
+        }
+        const bool q8_ffn = gr_read_group(1, !hc8::enabled, inj_, inj2_);   // true: nat_xq_ holds the MoE input's q8_1 (STRATA_QFUSE)
         stamp(l, 32, grp);   // the profile only: the FFN-side read ends here, the router starts
         // with CPU experts in the window the shared expert forks off once the doorbell is published (it no longer
         // competes with it for the GPU's first microseconds); STRATA_SH_FORK_LATE=0 forks at the top as before
@@ -2072,7 +2077,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const char* e = std::getenv("STRATA_FUSE_HEAD_GR");
         return e && e[0] == '1';
     }();
-    const bool fuse_head_gr = fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
+    const bool fuse_head_gr = !hc8::enabled && fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
                               !cvec().covers(g.n_layers - 1);
     auto post = [&](int64_t l, int grp) -> bool {
         auto* q4p = prof_on_ && q4tr::mode()==2 && G==1 && !device_plan_ && !m_bal_ ?
@@ -2229,7 +2234,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
 #endif
         }
-        if (l == g.n_layers - 1) {
+        if(hc8::enabled){
+            gr_write_multi(Rt(tb),bo_+tb*N,inj2_+tb*HC,gs,Rt(tb),n,cs);
+            hc8::project(Rt(tb),2*l+1,n,cs);
+        } else if (l == g.n_layers - 1) {
             if (!fuse_head_gr) {
                 if (dec_batch && !g_no_multi_gr) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
                 else for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);

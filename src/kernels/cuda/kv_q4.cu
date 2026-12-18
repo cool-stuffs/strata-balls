@@ -1,3 +1,8 @@
+#include "strata/kernels/nv8.cuh"
+namespace nv8 {
+static __device__ __constant__ int use_write=0;
+bool init_write(){ int on=1; return cudaMemcpyToSymbol(use_write,&on,sizeof(on))==cudaSuccess; }
+}
 // src/kernels/cuda/kv_q4.cu - see include/strata/kernels/kv_q4.hpp. Q4_0 KV with Walsh-Hadamard rotation
 // (from PR #21 by code-martin; KV-streaming integration and the deterministic group maximum added on merge).
 #include "strata/kernels/kv_q4.hpp"
@@ -73,6 +78,14 @@ __global__ void fwht256_kernel(const float* __restrict__ src, float* __restrict_
 // (element t in the low nibble, t + 16 in the high one). Ties in |x| resolve to the larger value in EVERY lane,
 // so all lanes agree on d (a plain `a > amax` could leave lanes with opposite signs and one block two scales).
 __device__ __forceinline__ uint16_t q4_group(float x, int lane, uint8_t& byte) {
+    if(nv8::use_write){
+        float a=fabsf(x);
+        for(int i=8;i;i>>=1)a=fmaxf(a,__shfl_xor_sync(0xffffffffu,a,i));
+        int sc=nv8::encode(a/6.f);if(a>0 && !sc)sc=1;
+        int q=nv8::code(sc?x/nv8::scale(sc):0.f);
+        byte=(uint8_t)(q|(__shfl_xor_sync(0xffffffffu,q,16)<<4));
+        return (uint16_t)(sc|(__shfl_xor_sync(0xffffffffu,sc,16)<<8));
+    }
     float amax = fabsf(x), mval = x;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
@@ -170,8 +183,8 @@ __global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint
     const int kq = (t < 16) ? ((k_byte & 0x0F) - 8) : ((k_byte >> 4) - 8);
     const int vq = (t < 16) ? ((v_byte & 0x0F) - 8) : ((v_byte >> 4) - 8);
     const long long dst_offset = ((id * kv_heads + h) * head_dim) + (b * QK4_0 + t);
-    k_scratch[dst_offset] = f16_from_f32((float) kq * kd);
-    v_scratch[dst_offset] = f16_from_f32((float) vq * vd);
+    k_scratch[dst_offset] = f16_from_f32(nv8::use_write?nv8::at(k_blk,t):(float) kq * kd);
+    v_scratch[dst_offset] = f16_from_f32(nv8::use_write?nv8::at(v_blk,t):(float) vq * vd);
 }
 
 void need_256(const QsaShapes& s, const char* what) {
@@ -239,3 +252,28 @@ void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* 
 }
 
 }  // namespace strata::kernels
+
+namespace strata::kernels {
+// Startup parity: two distinct scales in a warp, every nibble and every finite E4M3 magnitude.
+__global__ void nv8_probe(int* bad){
+    int t=threadIdx.x;
+    float values[8]={0.f,.5f,1.f,1.5f,2.f,3.f,4.f,6.f};
+    float x=values[t&7]*((t&8)?-1.f:1.f)*(t<16?1.f:.25f);
+    uint8_t byte=0;uint16_t scales=q4_group(x,t,byte);
+    __shared__ block_q4_0 b;
+    if(t==0)b.d=scales;
+    if(t<16)b.qs[t]=byte;
+    __syncthreads();
+    if(b.d!=0x2838 || nv8::at(&b,t)!=x)atomicAdd(bad,1);
+    for(int i=t;i<=126;i+=32)if(nv8::encode(nv8::scale(i))!=i)atomicAdd(bad,1);
+}
+bool nv8_check(){
+    int* p=nullptr;int errors=-1;
+    if(cudaMalloc(&p,4)!=cudaSuccess)return false;
+    if(cudaMemset(p,0,4)==cudaSuccess){
+        nv8_probe<<<1,32>>>(p);
+        if(cudaMemcpy(&errors,p,4,cudaMemcpyDeviceToHost)!=cudaSuccess)errors=-1;
+    }
+    cudaFree(p);return errors==0;
+}
+}

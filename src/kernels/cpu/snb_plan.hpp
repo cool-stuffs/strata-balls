@@ -3,7 +3,7 @@
 #include <cstdint>
 // Only the host writes the cut points, before begin_batch releases its epoch.
 namespace snbplan {
-template <class Job> inline bool split(int *cuts, int tasks, int per, const Job *jobs, int nb) {
+template <class Job> inline bool split(int *cuts, int tasks, int per, const Job *jobs, int nb, int flags = 0) {
     if (tasks <= 1 || tasks > 256 || per < 16 || nb < 1 || nb > 96 || per > 65536 || per * nb < tasks)
         return false;
     int w[96], total = 0;
@@ -17,15 +17,17 @@ template <class Job> inline bool split(int *cuts, int tasks, int per, const Job 
         total += w[i];
         mixed |= w[i] != w[0];
     }
-    if (!mixed)
+    if (!mixed && !(flags & 10))
         return false;
     const int rows = per * nb;
-    const int align = rows >= tasks * 64 ? 16 : rows >= tasks * 16 ? 4 : 1;
+    const int align = (flags & 8) && rows >= tasks * 16 ? 16 : rows >= tasks * 64 ? 16 : rows >= tasks * 16 ? 4 : 1;
     int e = 0, prior = 0;
     cuts[0] = 0;
     cuts[tasks] = rows;
     for (int j = 1; j < tasks; j++) {
         int64_t target = int64_t(j) * total * per / tasks;
+        // Front-load work; small final claims limit the impact of a slow SMT sibling.
+        if (flags & 2) target += int64_t(total)*per*j*(tasks-j)/(3LL*tasks*tasks);
         while (e + 1 < nb && target >= int64_t(prior + w[e]) * per) {
             prior += w[e++];
         }

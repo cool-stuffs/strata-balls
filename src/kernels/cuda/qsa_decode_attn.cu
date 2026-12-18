@@ -1,3 +1,8 @@
+#include "strata/kernels/nv8.cuh"
+namespace nv8 {
+static __device__ __constant__ int use_read=0;
+bool init_read(){ int on=1; return cudaMemcpyToSymbol(use_read,&on,sizeof(on))==cudaSuccess; }
+}
 // src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/core/sm75_series.hpp"
@@ -66,6 +71,12 @@ __device__ __forceinline__ void load8_q4(const QsaAttnPools& p, bool value, long
     const int b = d0 / QK4_0;
     const int rem = d0 % QK4_0;
     const block_q4_0* blk = reinterpret_cast<const block_q4_0*>((value ? p.v_q4 : p.k_q4) + row * bytes_per_head) + b;
+    if(nv8::use_read){
+        const float sc=nv8::scale((blk->d>>((rem>>4)*8))&255);
+        #pragma unroll
+        for(int k=0;k<8;k++)out[k]=sc*nv8::decode(blk->qs[(rem&15)+k]>>((rem>>4)*4));
+        return;
+    }
     const float d = __half2float(__ushort_as_half(blk->d));
     const int j = (rem == 0 || rem == 16) ? 0 : 8;
     const uint8_t* bytes = blk->qs + j;
@@ -278,7 +289,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
             const int j = rem < 16 ? rem : (rem - 16);
             const uint8_t byte = blk->qs[j];
             const int nibble = (rem < 16) ? ((byte & 0x0F) - 8) : ((byte >> 4) - 8);
-            v = (float) nibble * d;
+            v = nv8::use_read?nv8::at(blk,rem):(float) nibble * d;
         }
 #pragma unroll
         for (int h = 0; h < G; ++h) acc[h] = fmaf(sp[h][c], v, acc[h]);
@@ -544,7 +555,7 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
         const int j = rem < 16 ? rem : (rem - 16);
         const uint8_t byte = blk->qs[j];
         const int nibble = (rem < 16) ? ((byte & 0x0F) - 8) : ((byte >> 4) - 8);
-        return (float) nibble * dd;
+        return nv8::use_read?nv8::at(blk,rem):(float) nibble * dd;
     }
 }
 

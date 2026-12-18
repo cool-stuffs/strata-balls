@@ -1,0 +1,3 @@
+#!/bin/sh
+cd "/home/mandryk/LLM/strata"
+exec "/home/mandryk/LLM/strata/.venv/bin/python" "/home/mandryk/LLM/strata/serve/server.py" "--tui" "--engine" "strata" "--config" "/home/mandryk/LLM/strata/strata-q4_lite.json" "--port" "8080" "--open"

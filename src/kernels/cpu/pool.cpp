@@ -1187,6 +1187,7 @@ void ExpertPool::wait_done(int n) {
 }
 
 void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
+    unsigned pending = 0;
     const int s = numa_n_ == 0 ? 0 : id >= 0 ? wslice_[(size_t) id] : hslice_;
     for (;;) {
         // STRATA_NUMA_SPLIT: a mode-5/6 batch lives on the slice heads, any other on `head_`; the epoch tag makes the
@@ -1230,6 +1231,15 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 const int r0 = row0 + l0, r1 = row0 + l1;
                 SplitBufMulti& sb = split_multi_[(size_t) e];
                 const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;   // 149-cold: same types and rows
+#if defined(__GNUC__) && defined(__x86_64__)
+                if ((snb_flags & 4) && !sliced && nfmt->gu_type==13 && nfmt->d_type==14 && !nfmt->tail_off) {
+                    const auto* x=mjobs_[e].blob;
+                    if (mode_==5) {
+                        __builtin_prefetch(x+size_t(r0)*nfmt->gu_row,0,3);
+                        __builtin_prefetch(x+nfmt->up_off+size_t(r0)*nfmt->gu_row,0,3);
+                    } else __builtin_prefetch(x+nfmt->down_off+size_t(r0)*nfmt->d_row,0,3);
+                }
+#endif
                 if (mode_ == 5 && q2_native_kernels(nfmt->gu_type)) {
                     // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
                     thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
@@ -1285,10 +1295,14 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             // the slice's last task stamps its drain time; read by the host once this thread has parked again
             if (ns.done.fetch_add(1, std::memory_order_release) + 1 == t)
                 ns.drained_ns.store(now_ns(), std::memory_order_relaxed);
+        } else if ((mode_ == 5 || mode_ == 6) && (snb_flags & 1)) {
+            // No batch can advance until all claimed tasks have been published.
+            ++pending;
         } else {
             done_.fetch_add(1, std::memory_order_release);
         }
     }
+    if (pending) done_.fetch_add(pending, std::memory_order_release);
 }
 
 void ExpertPool::run_phase(int mode, int n_tasks) {
@@ -1391,8 +1405,10 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         nfmt_ = &f;
         mrows_ = (int64_t) nb * f.n_ff;
         mtasks_ = numa_n_ > 0 ? numa_plan_phase((int) f.n_ff, nb) : phase_tasks(mrows_);
+        if (snb_gu != 3 && tasks_ == 0 && numa_n_ == 0 && f.n_ff == 512 && f.n_embd == 2048 && f.gu_type == 13 && f.d_type == 14)
+            mtasks_ = std::min(256, snb_gu * (n_ + (host_works_ ? 1 : 0)));
         const auto a = std::chrono::steady_clock::now();
-        snb_weighted_ = use_weights && snbplan::split(snb_cuts_, mtasks_, (int)f.n_ff, mjobs_, nb);
+        snb_weighted_ = use_weights && snbplan::split(snb_cuts_, mtasks_, (int)f.n_ff, mjobs_, nb, snb_flags);
         run_phase(5, mtasks_);
         const auto b = std::chrono::steady_clock::now();
         for (int e = 0; e < nb; ++e)
@@ -1402,7 +1418,9 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const auto c = std::chrono::steady_clock::now();
         mrows_ = (int64_t) nb * f.n_embd;
         mtasks_ = numa_n_ > 0 ? numa_plan_phase((int) f.n_embd, nb) : phase_tasks(mrows_);
-        snb_weighted_ = use_weights && snbplan::split(snb_cuts_, mtasks_, (int)f.n_embd, mjobs_, nb);
+        if (snb_down != 3 && tasks_ == 0 && numa_n_ == 0 && f.n_ff == 512 && f.n_embd == 2048 && f.gu_type == 13 && f.d_type == 14)
+            mtasks_ = std::min(256, snb_down * (n_ + (host_works_ ? 1 : 0)));
+        snb_weighted_ = use_weights && snbplan::split(snb_cuts_, mtasks_, (int)f.n_embd, mjobs_, nb, snb_flags);
         run_phase(6, mtasks_);
         const auto d = std::chrono::steady_clock::now();
         ms_multi_gu += std::chrono::duration<double, std::milli>(b - a).count();

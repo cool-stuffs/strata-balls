@@ -1,0 +1,25 @@
+--- a/serve/server.py
++++ b/serve/server.py
+@@ -4272,11 +4272,17 @@
+                 print(f'[VB] page cache only: {exc}',flush=True)
+         t = time.monotonic()
+         reserve = (self._engine_reserve() or 0)+v.elastic_mib
+-        stats = self.engine.vram(reserve)
+-        self.vision_held = True
+-        print(f'[VB] loan target={reserve} {stats}',flush=True)
+-        if stats.get('vram_free_mib',0)+16 < reserve:
+-            raise ValueError('VisionBoost: insufficient free VRAM after shrinking expert cache; see [VB] loan')
++        target = reserve
++        for attempt in range(4):
++            stats = self.engine.vram(target)
++            self.vision_held = True
++            free = int(stats.get('vram_free_mib', 0))
++            print(f'[VB] loan #{attempt+1} need={reserve} target={target} {stats}', flush=True)
++            if free >= reserve:
++                break
++            if free <= 0 or attempt == 3:
++                raise ValueError(f'VisionBoost: need {reserve} MiB, only {free} MiB free after {attempt+1} attempts')
++            target += max(256, ((reserve-free+255)//256)*256)
+         v.restart()
+         print(f'[VB] GPU reader ready in {time.monotonic()-t:.3f}s',flush=True)
+ 

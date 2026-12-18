@@ -172,3 +172,84 @@ void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* b
 }
 
 }  // namespace strata::kernels
+
+#include "strata/kernels/hc8.hpp"
+#include <cstdio>
+#include <cmath>
+namespace hc8 {
+bool enabled=false;
+static float* table=nullptr;
+constexpr int width=2048, elements=82*4*width;
+bool load(const char* path,uint64_t& digest){
+    std::vector<float> a(elements+82);
+    auto f=std::fopen(path,"rb"); if(!f)return false;
+    char h[9]={};
+    bool ok=std::fread(h,1,8,f)==8 && std::string(h)=="B8HC0001" &&
+        std::fread(a.data(),4,a.size(),f)==a.size() && std::fgetc(f)==EOF;
+    std::fclose(f); if(!ok)return false;
+    for(float x:a)if(!std::isfinite(x)||std::fabs(x)>4)return false;
+    digest=14695981039346656037ull;
+    const auto* bytes=reinterpret_cast<const unsigned char*>(a.data());
+    for(size_t i=0;i<a.size()*4;++i)digest=(digest^bytes[i])*1099511628211ull;
+    if(cudaMalloc((void**)&table,a.size()*4)!=cudaSuccess ||
+       cudaMemcpy(table,a.data(),a.size()*4,cudaMemcpyHostToDevice)!=cudaSuccess)return false;
+    enabled=true;
+    std::vector<float> input(width*4),got(width*4);
+    for(int i=0;i<width*4;++i)input[i]=float((i*73)%101-50)/50.f;
+    float* buf=nullptr;
+    if(cudaMalloc(&buf,input.size()*4)!=cudaSuccess)return false;
+    for(int site: {0,39,79,80,81}){
+        if(cudaMemcpy(buf,input.data(),input.size()*4,cudaMemcpyHostToDevice)!=cudaSuccess)return false;
+        project(buf,site,1,nullptr);
+        if(cudaMemcpy(got.data(),buf,input.size()*4,cudaMemcpyDeviceToHost)!=cudaSuccess)return false;
+        for(int c=0;c<4;++c){
+            double dot[4]={};const float* v=a.data()+site*width*4;
+            for(int j=0;j<4;++j)for(int i=0;i<width;++i)dot[j]+=double(v[j*width+i])*input[c*width+i];
+            for(int i=0;i<width;++i){
+                double ref=input[c*width+i];
+                for(int j=0;j<4;++j)ref-=dot[j]*v[j*width+i]*a[elements+site];
+                if(!(std::fabs(ref-got[c*width+i])<1.e-4))return false;
+            }
+        }
+    }
+    cudaFree(buf);return true;
+}
+// One CTA per stream of each token. Dot products all use the original h.
+__global__ void hc_project(float* r,const float* v,const float* weights,int site){
+    const int t=threadIdx.x,lane=t&31,w=t>>5;
+    const float scale=weights[site];if(scale==0)return;
+    r+=blockIdx.x*width;
+    __shared__ float sums[4][8];
+    float a[4]={};float x[8];
+    #pragma unroll
+    for(int i=0;i<8;i++){
+        const int q=t+i*256;x[i]=r[q];
+        #pragma unroll
+        for(int j=0;j<4;j++)a[j]=fmaf(x[i],v[j*width+q],a[j]);
+    }
+    #pragma unroll
+    for(int j=0;j<4;j++){
+        for(int k=16;k;k>>=1)a[j]+=__shfl_down_sync(0xffffffffu,a[j],k);
+        if(!lane)sums[j][w]=a[j];
+    }
+    __syncthreads();
+    if(w<4){float y=lane<8?sums[w][lane]:0.f;
+        for(int k=4;k;k>>=1)y+=__shfl_down_sync(0xffffffffu,y,k);
+        if(!lane)sums[w][0]=scale*y;
+    }
+    __syncthreads();
+    #pragma unroll
+    for(int i=0;i<8;i++){
+        const int q=t+i*256;
+        #pragma unroll
+        for(int j=0;j<4;j++)x[i]=fmaf(-sums[j][0],v[j*width+q],x[i]);
+        r[q]=x[i];
+    }
+}
+void project(float* r,int site,int rows,void* stream){
+    if(!enabled||rows<1)return;
+    if(site<0||site>=82)throw std::runtime_error("HC8 site");
+    hc_project<<<rows*4,256,0,(cudaStream_t)stream>>>(r,table+site*4*width,table+elements,site);
+    if(cudaPeekAtLastError()!=cudaSuccess)throw std::runtime_error("HC8 launch");
+}
+}

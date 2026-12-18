@@ -1,3 +1,5 @@
+#include "strata/kernels/hc8.hpp"
+#include "strata/core/snb7.hpp"
 #include "strata/core/q4trace.hpp"
 #include "strata/core/logit_bias.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
@@ -2166,7 +2168,19 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
     const char* mix_env=std::getenv("STRATA_SNB_TUNE");
     const bool mix=smt_arm && smt.size()==14 && mix_env && !std::strcmp(mix_env,"1");
     const char* preset=std::getenv("STRATA_SNB_PRESET");
-    if (mix && preset && !std::strcmp(preset,"13")) {
+    const char* dec=std::getenv("STRATA_SNB_DECODE");
+    const bool fixed13=mix && preset && !std::strcmp(preset,"13");
+    const bool turbo=dec && !std::strcmp(dec,"turbo");
+    const bool tune_decode=fixed13 && tasks==0 && dec && (turbo || !std::strcmp(dec,"auto"));
+    if (fixed13 && !tune_decode) {
+        if (tasks==0 && dec && std::strlen(dec)==3 && dec[1]==':' && dec[0]>='2' && dec[0]<='8' && dec[2]>='2' && dec[2]<='8') {
+            cpu::ExpertPool::snb_gu=dec[0]-'0'; cpu::ExpertPool::snb_down=dec[2]-'0';
+            const char* flags=std::getenv("STRATA_SNB_FLAGS");
+            if(flags && std::strlen(flags)<=2 && std::strspn(flags,"0123456789")==std::strlen(flags) && std::atoi(flags)<=15)
+                cpu::ExpertPool::snb_flags=std::atoi(flags);
+            std::fprintf(stderr,"SNB5: fixed flags=%d\n",cpu::ExpertPool::snb_flags);
+            std::fprintf(stderr,"SNBDecode: fixed %s\n",dec);
+        }
         cpu::set_pool_cores_smt(true);
         cpu::set_pool_cores(std::vector<int>(smt.begin(),smt.begin()+13));
         std::fprintf(stderr,"SNBStart: preset 13 workers, skipping pool measurement\n");
@@ -2199,6 +2213,79 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
             if (cpu::q2_native_kernels(lay.fmt[(size_t) l].gu_type)) cpu::act_quant_any(x.data(), cpu::H, qact[at]);
             else cpu::native_quant_act(lay.fmt[(size_t) l], x.data(), nact.data() + at * cpu::kNativeActBytes);
         }
+    if (tune_decode) {
+        cpu::set_pool_cores_smt(true);
+        cpu::set_pool_cores(std::vector<int>(smt.begin(),smt.begin()+13));
+        using Pool=cpu::ExpertPool;
+        Pool pool(workers,true,host_works,cpu::PoolAffinity::All,tasks);
+        const int host=cpu::planned_host_core(cpu::PoolAffinity::All);
+        cpu::ThreadAffinity prev;
+        if(host>=0) prev=cpu::pin_current_thread(host);
+        // Compare complete pipelines, not isolated kernel rates. Same actual weights and
+        // same varying batch geometry for every arm; preflight checks all emitted rows.
+        int arms[20][3]={{3,3},{2,2},{3,2},{4,2},{4,3},{5,3},{4,4},{6,4},{6,6},{8,4}};
+        constexpr int variants[10]={0,1,2,4,8,3,9,11,7,15};
+        constexpr int N=sizeof(arms)/sizeof(arms[0]);
+        double samples[N][5]{};
+        bool valid[N]{};
+        std::vector<float> gold((size_t)nl*out.size());
+        auto run=[&](int c,int pass) {
+            Pool::snb_gu=arms[c][0]; Pool::snb_down=arms[c][1]; Pool::snb_flags=arms[c][2];
+            double elapsed=0;
+            for(int64_t l=0;l<nl;++l){
+                cpu::ExpertJobMulti jobs[4]{};
+                int nb=pass<0?4:3+int((l+pass)%2);
+                for(int j=0;j<nb;++j){
+                    auto& z=jobs[j];z.blob=blobs[(size_t)l*4+j];
+                    const int key=int((l*7+j*11+(pass+1)*13)%100);
+                    z.nt=pass<0?j+1:(key<3?3:key<20?2:1);
+                    for(int t=0;t<z.nt;++t){
+                        const size_t at=(size_t)l*4+t;
+                        z.act[t]=&qact[at];z.nact[t]=nact.data()+at*cpu::kNativeActBytes;
+                        z.out[t]=out.data()+((size_t)j*4+t)*cpu::H;
+                    }
+                }
+                if(pass<0) std::memset(out.data(),0,out.size()*sizeof(float));
+                auto a=Clock::now();
+                pool.run_split_multi_native(lay.fmt[(size_t)l],jobs,nb);
+                auto end=Clock::now();
+                elapsed+=std::chrono::duration<double,std::milli>(end-a).count();
+                if(pass<0){
+                    auto* ref=gold.data()+l*out.size();
+                    if(!c) std::memcpy(ref,out.data(),out.size()*sizeof(float));
+                    else if(std::memcmp(ref,out.data(),out.size()*sizeof(float))) return -1.;
+                }
+                while(std::chrono::duration<double,std::micro>(Clock::now()-end).count()<150.) {}
+            }
+            return elapsed;
+        };
+        auto race=[&](int base){
+            for(int c=base;c<base+10;++c) valid[c]=run(c,-1)>0;
+            for(int r=0;r<5;++r)for(int i=0;i<10;++i){
+                const int c=base+(r*3+(r%2?9-i:i))%10;
+                if(valid[c]) samples[c][r]=(run(c,2*r)+run(c,2*r+1))/2;
+            }
+            int best=base;
+            for(int c=base;c<base+10;++c){
+                std::sort(samples[c],samples[c]+5);
+                std::fprintf(stderr,"SNB5: %d:%d flags=%d median %.3f ms %s\n",arms[c][0],arms[c][1],arms[c][2],samples[c][2],valid[c]?"exact":"REJECT");
+                if(valid[c] && samples[c][2]<samples[best][2]) best=c;
+            }
+            return samples[best][2]<0.97*samples[base][2]?best:base;
+        };
+        int best=race(0);
+        if(turbo){
+            for(int i=0;i<10;++i){
+                arms[10+i][0]=arms[best][0];arms[10+i][1]=arms[best][1];arms[10+i][2]=variants[i];
+            }
+            int winner=race(10);
+            if(valid[winner]) best=winner;
+        }
+        Pool::snb_gu=arms[best][0];Pool::snb_down=arms[best][1];Pool::snb_flags=arms[best][2];
+        std::fprintf(stderr,"SNB5: selected %d:%d flags=%d workers=%d\n",Pool::snb_gu,Pool::snb_down,Pool::snb_flags,pool.workers());
+        if(host>=0) cpu::restore_thread_affinity(prev);
+        return cpu::PoolAffinity::All;
+    }
     int n_workers[8] = {0, 0};
     auto block = [&](cpu::PoolAffinity aff, int which) -> double {
         if (smt_arm) {   // which 1 = the smt layout, given to the pool as its core list
@@ -3336,13 +3423,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
         return 2;
     }
+    if(const char* fmt=std::getenv("STRATA_KV8");fmt && *fmt)o.kv=fmt;
+    nv8::active=o.kv=="nvfp4";
     if (o.kv == "q4") o.kv = "q4_0";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
+    if (!nv8::active && o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
         std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0 or k8v4\n");
         return 2;
     }
     strata::core::qsa_set_kv_int8(o.kv == "int8");
-    strata::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
+    strata::core::qsa_set_kv_q4(nv8::active || o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
     // STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation --kv q4_0 already uses. Opt-in: first-token KL to
     // fp16 K/V improved on an NVFP4 pack (0.0066 -> 0.0051) but not on IQ2_XS (0.0022 -> 0.0054)
     const char* kv_rot = std::getenv("STRATA_KV_ROT");
@@ -4113,6 +4202,21 @@ int main(int argc, char** argv) {
     // before session_init: every graph captured from here on has the vector's kernels where it applies
     std::string cvec_summary = "0";
     uint64_t cvec_digest = 0;   // a session file is bound to the loaded vector (0: none)
+    if(nv8::active){
+        int dev=-1;cudaDeviceProp prop{};
+        if(multi_gpu || o.batch!=0 || cudaGetDevice(&dev)!=cudaSuccess || cudaGetDeviceProperties(&prop,dev)!=cudaSuccess ||
+            prop.major!=7 || prop.minor!=0 || g.head_dim!=256 || !nv8::init_read() || !nv8::init_write() || !strata::kernels::nv8_check()){
+            std::fprintf(stderr,"NV8 requires single SM70, HD256\n");return 2;
+        }
+        std::fprintf(stderr,"NV8 experimental E2M1 E4M3/16 global=1 no FWHT\n");
+    }
+    std::fprintf(stderr,"BOOST8 KV=%s\n",o.kv.c_str());
+    if(const char* path=std::getenv("STRATA_HC8" );path && *path){
+        if(multi_gpu || !o.cvec_files.empty() || o.batch!=0 || g.n_layers!=40 || g.n_embd!=2048 || g.hc!=4 || !hc8::load(path,cvec_digest)){
+            std::fprintf(stderr,"HC8: invalid pack or incompatible geometry, split or cvec\n");return 2;
+        }
+        std::fprintf(stderr,"HC8 rank=4 streams=4 sites=82 active digest=%llx\n",(unsigned long long)cvec_digest);
+    }
     if (!o.cvec_files.empty()) {
         std::string ce;
         if (!load_control_vectors(o, g, cvec_summary, cvec_digest, ce)) {
@@ -7742,7 +7846,7 @@ int main(int argc, char** argv) {
     static const bool equal_chunks = [] { const char* e = std::getenv("STRATA_PREFILL_EQUAL"); return e != nullptr && e[0] == '1'; }();
     auto equal_chunk = [&](int64_t tokens, int64_t max_chunk) -> int64_t {
         const int64_t plain = request_chunk(tokens, max_chunk);
-        if (!equal_chunks || tokens <= 0 || max_chunk <= 0) return plain;
+        if ((!equal_chunks && snb7::pp.load()<2) || tokens <= 0 || max_chunk <= 0) return plain;
         const int64_t n = tokens / max_chunk + (tokens % max_chunk != 0);
         const int64_t last = tokens - (n - 1) * max_chunk;
         if (n <= 1 || last < strata::prefill::Prefill::stream_all_min_tokens()) return plain;
@@ -10503,17 +10607,21 @@ int main(int argc, char** argv) {
                     else vict.emplace_back(u[e], e);
                 }
                 if (cand.empty() || vict.empty()) continue;
+                const int tune=snb7::tg.load(std::memory_order_relaxed);
+                const float min_gain=snb7::gain(tune,o.adapt_min_gain);
+                if (tune && snb7::skip(cand,vict,min_gain)) continue;
                 std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
                 const size_t nc = std::min(cand.size(), vict.size());
                 std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
                                   [](auto& a, auto& b) { return a.first < b.first; });
                 for (size_t i = 0; i < nc; ++i) {
-                    if (cand[i].first < vict[i].first + o.adapt_min_gain) break;
+                    if (cand[i].first < vict[i].first + min_gain) break;
                     swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
                 }
             }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-            if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
+            const int cap7=snb7::budget(snb7::tg.load(),o.adapt_swaps);
+            if ((int) swaps.size() > cap7) swaps.resize((size_t) cap7);
             if (aov) {   // 0.1.43: the copies go in layer order and each layer's landing is told to the verify window
                 std::stable_sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.layer < b.layer; });
                 agate.landed.store(-1, std::memory_order_release);
@@ -10777,19 +10885,22 @@ int main(int argc, char** argv) {
                     else vict.emplace_back(u[e], e);
                 }
                 if (cand.empty() || vict.empty()) continue;
+                const int tune=snb7::tg.load(std::memory_order_relaxed);
+                const float min_gain=snb7::gain(tune,o.adapt_min_gain);
+                if (tune && snb7::skip(cand,vict,min_gain)) continue;
                 std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
                 const size_t nc = std::min(cand.size(), vict.size());
                 std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
                                   [](auto& a, auto& b) { return a.first < b.first; });
                 for (size_t i = 0; i < nc; ++i) {
-                    if (cand[i].first < vict[i].first + o.adapt_min_gain) break;
+                    if (cand[i].first < vict[i].first + min_gain) break;
                     all.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
                 }
             }
             std::sort(all.begin(), all.end(), [](const C& a, const C& b) { return a.gain > b.gain; });
             aswaps.clear();
             for (const C& c : all) {
-                if ((int64_t) aswaps.size() >= a_cap) break;
+                if ((int64_t) aswaps.size() >= snb7::budget(snb7::tg.load(),(int)a_cap)) break;
                 const int32_t slot = a_res[(size_t) c.layer * g.n_expert + c.out];
                 if (slot < 0) continue;
                 // an exchange (as resident_stage_swaps): `in` from the RAM copy, `out` held by its slot alone takes its
@@ -12598,6 +12709,15 @@ int main(int argc, char** argv) {
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
+            const auto lab=(!multi_gpu && !pipe && !geni && o.batch==0) ? snb7::load() : snb7::Profile{};
+            snb7::measure.store(lab.id>0);snb7::pp.store(lab.p);snb7::layers=0;snb7::cpu=0;snb7::stream=0;snb7::bulk=0;snb7::chunks=0;snb7::saved=0;
+            int lab_ok=0,lab_test=0;
+            const bool lab_spec=use_mtp && !spec_cost && req_spec_min_p==o.spec_min_p && req_spec_min_p>0;
+            if(lab_spec && lab.t==6)req_spec_min_p=0.38;
+            if(lab_spec && lab.t==7)req_spec_min_p=0.60;
+            if(!req_pcie_set && (lab.t==4 || lab.t==5)){
+                req_pcie_frac=lab.t==4?0.0:0.12; req_pcie_set=true;
+            }
             req_imgs.clear();
             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
             if (geni || !mrope_identity) {
@@ -12718,6 +12838,14 @@ int main(int argc, char** argv) {
             }
             cur = ids;
             const Clock::time_point r0 = Clock::now();
+            auto mark8=[&](const char* stage){
+                if(!lab.id)return;
+                const auto stamp=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+                if(auto f=std::fopen((lab.dir+"/phase8.csv").c_str(),"a")){
+                    std::fprintf(f,"%lld,%lld,%s,%lld,%lld,%d,%s\n",lab.id,(long long)stamp,stage,(long long)n,(long long)req_pin,int(hc8::enabled),o.kv.c_str());std::fclose(f);
+                }
+            };
+            mark8("start");
             const int64_t streamed0 = sp.chain_experts_streamed();   // the DONE line's experts_streamed= is the difference
             // ---- where this request starts reading: the live session, or a checkpoint, whose tokens AND pictures are
             // exactly the start of this prompt - at most n - 1 of them, the last token is always the first window
@@ -14141,6 +14269,7 @@ int main(int argc, char** argv) {
                 std::printf("ERR an adaptive refill failed\n");
                 return 1;
             }
+            snb7::tg.store(lab.t); // previous adaptation has drained
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             strata::kernels::SamplerParams req_sp;
             req_sp.greedy = req_temperature <= 0.0f;
@@ -14333,6 +14462,8 @@ int main(int argc, char** argv) {
                     break;
                 }
                 at = to;
+                const bool ck8=to==turn_at||to==root_at||to==message_at||to==pin_at;
+                if(ck8)mark8("checkpoint_begin");
                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
                     !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
                     std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
@@ -14340,6 +14471,7 @@ int main(int argc, char** argv) {
                 }
                 if (to == pin_at && !pin_checkpoint(pin_at))
                     std::fprintf(stderr, "strata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
+                if(ck8)mark8("checkpoint_end");
                 if (trace && to == message_at)
                     std::fprintf(stderr, "strata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
                                  (long long) message_at, (long long) (turn_at - message_at));
@@ -14370,6 +14502,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "
                                      "them\n", (long long) il_parts + 1, il_ms);
             const double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
+            mark8("pp_end");
             std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
             std::fflush(stdout);
             // the verify windows: the first holds the last prompt token alone (STRATA_ADMIT_MERGE_FIRST: the prompt
@@ -15351,6 +15484,13 @@ int main(int argc, char** argv) {
                     ++t2_rej[a];
                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
                 }
+                if (lab_spec && lab.t>=8 && !first_window && !from_sfx && !chain_n && T>1) {
+                    lab_ok+=a;lab_test+=std::min(T-1,a+1);
+                    if(lab_test>=32){
+                        req_spec_min_p=snb7::cutoff(req_spec_min_p,double(lab_ok)/lab_test);
+                        lab_ok=lab_test=0;
+                    }
+                }
                 const Clock::time_point tw1 = Clock::now();
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
@@ -15404,12 +15544,14 @@ int main(int argc, char** argv) {
                     std::unique_lock<std::mutex> guard(in_mu);
                     in_shared->q4_go=false;
                     guard.unlock();
+                    mark8("fence_begin");
                     std::printf("Q4FENCE\n"); std::fflush(stdout);
                     guard.lock();
                     in_cv.wait_for(guard,std::chrono::milliseconds(300),[&]{
                         return stop_req.load() || in_shared->q4_go || in_eof || !in_lines.empty();
                     });
                 }
+                if(lab.id && q4_fence==0 && produced_n==512)mark8("at512");
                 const Clock::time_point tw2 = Clock::now();
                 // coupled drafts with penalties: the next window's row-0 history (`consumed` holds this window's
                 // commit, outv[a] is its row 0) - the drafts extend it on the device as the verify rows will
@@ -15424,7 +15566,7 @@ int main(int argc, char** argv) {
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
                 }
                 const auto q4auto0=q4clock();
-                pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
+                if(lab.t==4 || lab.t==5){if(pcie_auto.on)pcie_auto.mark(drive.d.ms_run,drive.d.multi_misses);} else pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
                 const auto q4join0=q4clock();
                 if (adapt_thr.joinable()) {
                     const Clock::time_point taj0 = Clock::now();
@@ -15477,10 +15619,29 @@ int main(int argc, char** argv) {
                 p += a + 1;
             }
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+            mark8("decode_end");
             // the last commit (set_commit_async): the session is complete before anything reads or copies it
             if (!ver.wait_commit(err)) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
+            }
+            mark8("commit_end");
+            if(lab.id>0){
+                const auto ds=dec_snap();
+                if(auto* f=std::fopen((lab.dir+"/verify8.csv").c_str(),"a")){
+                    std::fprintf(f,"%lld,%lld,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n",lab.id,(long long)dec_windows,
+                        ds.wait-ds0.wait,ds.pool-ds0.pool,ds.host-ds0.host,ds.plan-ds0.plan,
+                        ds.actq-ds0.actq,ds.jobs-ds0.jobs,ds.run-ds0.run);std::fclose(f);
+                }
+                if(auto* fp=std::fopen((lab.dir+"/native.csv").c_str(),"a")){
+                    std::fprintf(fp,"%lld,%d,%d,%lld,%lld,%lld,%.3f,%.3f,%lld,%lld,%.3f,%.3f,%.3f,%.3f,%.3f,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%.4f,%.4f,%lld,%lld\n",
+                        lab.id,lab.p,lab.t,(long long)n,(long long)read_from,(long long)produced_n,prompt_ms,decode_ms,
+                        (long long)dec_windows,(long long)dec_T,dt_run,dt_commit,dt_draft,dt_adapt_wait,dt_adapt_join,
+                        (long long)(ds.hits-ds0.hits),(long long)(ds.misses-ds0.misses),(long long)(ds.pcie-ds0.pcie),
+                        snb7::chunks.load(),snb7::bulk.load(),snb7::layers.load(),snb7::cpu.load(),snb7::stream.load(),
+                        req_spec_min_p,req_pcie_frac,(long long)((ajob?a_swapped:adapt_nswaps)-dt_sw0),snb7::saved.load());
+                    std::fclose(fp);
+                }
             }
             if (dec_timing && dec_windows > 0) {
                 const DecSnap d1 = dec_snap();
@@ -15525,6 +15686,7 @@ int main(int argc, char** argv) {
                              (long long) pp_reached);
             }
             static const bool state_hash = std::getenv("STRATA_STATE_HASH") != nullptr;
+            mark8("live_end");
             if (state_hash && !cancelled && o.prompt_cache > 0) {   // every finished request, ckpt=0 too (parity gates)
                 // DEBUG: a fingerprint of every part of the session over the positions it holds ([0, L)), and
                 // separately of what lies past them in the last KV page (stale cells, fine unless something reads them)
@@ -15653,6 +15815,7 @@ int main(int argc, char** argv) {
             if (o.lookup_chain > 0)
                 std::snprintf(chain_txt, sizeof(chain_txt), " %lld %lld %lld %lld %lld", (long long) chain_ok,
                               (long long) chain_drafts, (long long) sfx_ok, (long long) sfx_drafts, (long long) dec_windows);
+            mark8("done");
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
             std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
                         "experts_streamed=%lld\n",

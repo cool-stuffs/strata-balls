@@ -2221,6 +2221,22 @@ class StrataEngine:
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
         if q4fence and getattr(self,"q4fence",False) and not embeddings:
             head += f" q4fence={int(q4fence)}"
+        labdir=os.environ.get("STRATA_LAB_DIR")
+        trace_id=0
+        if labdir:
+            try:
+                with open(os.path.join(labdir,"control")) as fp:
+                    rid,_,_,expires=map(int,fp.read(120).split())
+                    if expires>=time.time(): trace_id=rid
+            except (ValueError,OSError): pass
+        def stamp8(stage):
+            if not trace_id:return
+            now=time.monotonic_ns()//1000
+            try:
+                with open(os.path.join(labdir,"py8.csv"),"a") as fp:
+                    fp.write(f"{trace_id},{now},{stage},{len(ids)}\n")
+            except OSError:pass
+        stamp8("send")
         tui_events.emit(f"REQ {len(ids)}")
         try:
             self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
@@ -2275,6 +2291,7 @@ class StrataEngine:
                         return
                     yield int(line[2:])
                 elif line.strip() == "Q4FENCE":
+                    stamp8("fence")
                     if cancel.is_set():
                         return
                     self.proc.stdin.write("Q4GO\n")
@@ -2298,6 +2315,7 @@ class StrataEngine:
                     except (IndexError, ValueError):
                         pass
                 elif line.startswith("DONE"):
+                    stamp8("received")
                     self._parse_done(line)
                     done = True
                     if self.last.get("finish") == "nonfinite":   # #879
@@ -2310,6 +2328,7 @@ class StrataEngine:
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
                 if self.can_stop:
                     try:
+                        stamp8("stop")
                         self.proc.stdin.write("STOP\n")
                         self.proc.stdin.flush()
                     except OSError:
@@ -2330,6 +2349,7 @@ class StrataEngine:
                     if line is None or line.startswith("ERR"):
                         break
                     if line.startswith("DONE"):
+                        stamp8("drained")
                         self._parse_done(line)
                         break
                     if not self.can_stop:
@@ -2630,7 +2650,17 @@ class Vision:
 
     def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False):
         args = self.reader_args(cfg)
-        self.dir = self.work_dir()
+        self.vb = cfg.get("snb_mode", "")
+        self.vb_ram = None
+        self.vb_proj = cfg.get("mmproj")
+        self.vb_last = 0.
+        self.vb_start = None
+        if self.vb and Path('/dev/shm').is_dir() and shutil.disk_usage('/dev/shm').free > (2<<30):
+            self.dir = Path(tempfile.mkdtemp(prefix='strata-vb-',dir='/dev/shm'))
+        else:
+            self.dir = self.work_dir()
+        if self.vb:
+            env = dict(env if env is not None else os.environ,STRATA_VB_READER="1")
         self.spawn = (args, log, env)                   # to start it again after an unload
         # AMD: the GPU reader (strata-vision-hip) has the CPU reader (strata-vision, same program, no GPU runtime) to
         # fall back on when it does not start; _start switches to it by itself
@@ -2869,17 +2899,27 @@ class Vision:
     def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
         """-> (embeddings file, number of image tokens).  `source`: what load() reads, or the image's bytes.
         `keep`: files the caller still needs (never evicted by this call)."""
+        vt = os.getenv("STRATA_VISION_TRACE")=="1"
+        v0 = time.monotonic()
         data = self.normalize(source if isinstance(source, bytes) else self.load(source))
         key = hashlib.sha256(data).hexdigest()[:32]
+        v1 = time.monotonic()
         with self.lock:
             self._ensure_dir()
+            if key in self.cache and not self.cache[key][0].is_file():
+                del self.cache[key]
             if key in self.cache:
                 self.cache[key] = self.cache.pop(key)                  # most recently used last
+                if vt: print(f"[V1] hit tokens={self.cache[key][1]} prep={v1-v0:.3f}s",flush=True)
                 return self.cache[key]
+            if getattr(self,'vb_start',None) and not self.alive():
+                self.vb_start()
+                v1 = time.monotonic()
             if self.proc is None or self.proc.stdin is None:           # an elastic encoder not started yet, or one that was unloaded
                 raise ValueError("the picture reader is not running")
             img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
             img.write_bytes(data)
+            v2 = time.monotonic()
             try:
                 self.proc.stdin.write(f"ENC {img.name} {out.name}\n")      # relative to the encoder's cwd (#480)
                 self.proc.stdin.flush()
@@ -2894,6 +2934,7 @@ class Vision:
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
             self.cache[key] = (out, int(line.split()[1]))
+            if vt: print(f"[V1] miss tokens={self.cache[key][1]} prep={v1-v0:.3f}s lock_write={v2-v1:.3f}s ENC={time.monotonic()-v2:.3f}s",flush=True)
             self.warn_if_over_limit(self.cache[key][1])
             held = {str(p) for p in keep} | {str(out)}
             for old in list(self.cache):                               # oldest first, but never one still in use
@@ -2936,6 +2977,9 @@ class Vision:
         """#914: close() for good: the server ends, so the encoder's directory (one ~10 MB .sve per image, on a tmpfs
         /tmp that is RAM) goes with it instead of piling up with every start.  unload() keeps it for the restart."""
         self.close()
+        if getattr(self,'vb_ram',None):
+            self.vb_ram.close()
+            self.vb_ram = None
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
@@ -4211,6 +4255,77 @@ class Service:
         started with, a segment or more below the size it had)."""
         return self.vram_reserve if self.vram_reserve_asked else 0
 
+    def _vb_restore(self):
+        # Caller already owns the service FIFO. Never reacquire it here.
+        v = self.vision
+        t = time.monotonic()
+        v.unload()
+        if self.vision_held and self.loaded():
+            stats = self.engine.vram(self._engine_reserve())
+            print(f"[VB] restored {stats} elapsed={time.monotonic()-t:.3f}s",flush=True)
+        self.vision_held = False
+
+    def _vb_start(self):
+        v = self.vision
+        if not self.loaded():
+            self.ensure_loaded()
+        if getattr(self.engine, 'batch', 0):
+            raise ValueError('VisionBoost requires serial --serve')
+        if v.vb_ram is None and os.getenv('STRATA_VB_RAM','1') == '1':
+            import mmap, ctypes
+            v.vb_ram = False
+            try:
+                size = os.stat(v.vb_proj).st_size
+                avail = int(next(x.split()[1] for x in Path('/proc/meminfo').read_text().splitlines() if x.startswith('MemAvailable:')))*1024
+                if 0 < size <= (4<<30) and avail > size+(6<<30):
+                    with open(v.vb_proj,'rb') as f:
+                        m = mmap.mmap(f.fileno(),0,access=mmap.ACCESS_COPY)
+                    libc = ctypes.CDLL(None,use_errno=True)
+                    addr = ctypes.addressof(ctypes.c_char.from_buffer(m))
+                    if libc.mlock(ctypes.c_void_p(addr),ctypes.c_size_t(size)) == 0:
+                        v.vb_ram = m
+                        print(f'[VB] mmproj locked {size>>20} MiB',flush=True)
+                    else:
+                        m.close()
+                        print('[VB] mlock refused; using page cache',flush=True)
+            except (OSError,ValueError,StopIteration,MemoryError) as exc:
+                print(f'[VB] page cache only: {exc}',flush=True)
+        t = time.monotonic()
+        reserve = (self._engine_reserve() or 0)+v.elastic_mib
+        target = reserve
+        for attempt in range(4):
+            stats = self.engine.vram(target)
+            self.vision_held = True
+            free = int(stats.get('vram_free_mib', 0))
+            print(f'[VB] loan #{attempt+1} need={reserve} target={target} {stats}', flush=True)
+            if free >= reserve:
+                break
+            if free <= 0 or attempt == 3:
+                raise ValueError(f'VisionBoost: need {reserve} MiB, only {free} MiB free after {attempt+1} attempts')
+            target += max(256, ((reserve-free+255)//256)*256)
+        v.restart()
+        print(f'[VB] GPU reader ready in {time.monotonic()-t:.3f}s',flush=True)
+
+    def _vb_encode(self,images,cancel,max_new):
+        v = self.vision
+        if not getattr(v,'vb',None):
+            self._vision_up()
+            return (v.encode_all(images,cancel) if hasattr(v,'encode_all') else [v.encode(src) for src in images])
+        ok = False
+        v.vb_start = self._vb_start
+        try:
+            out = v.encode_all(images,cancel)
+            ok = True
+            return out
+        finally:
+            v.vb_start = None
+            self.last_image_at = time.time()
+            burst = time.monotonic()-v.vb_last < v.elastic_idle_s
+            v.vb_last = time.monotonic()
+            retain = v.vb=='resident' or (v.vb=='adaptive' and (burst or len(images)>1) and 0<(max_new or 0)<=256)
+            if self.vision_held and (not ok or not retain):
+                self._vb_restore()
+
     def _vision_up(self):
         """The image turn's start for an elastic encoder that is not running (the caller holds self.fifo): the expert
         cache first keeps the encoder's elastic_mib of VRAM free on top of the reserve, then the encoder starts (load and
@@ -4243,7 +4358,7 @@ class Service:
         v = self.vision
         if not getattr(v, "elastic", False) or not (self.vision_held or v.alive()):
             return "nothing"
-        if not force and time.time() - self.last_image_at < v.elastic_idle_s:
+        if not force and (getattr(v,"vb",None)=="resident" or time.time() - self.last_image_at < v.elastic_idle_s):
             return "busy"
         if not self.fifo.acquire(blocking=False):
             return "busy"
@@ -4833,8 +4948,11 @@ class Service:
                         if src.startswith(("http://", "https://")):
                             src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
                         with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
-                            self._vision_up()         # an elastic encoder is not running until a picture needs it
-                            self.vision.encode(src)
+                            if getattr(self.vision,'vb',None):
+                                self._vb_encode([src],cancel,0)
+                            else:
+                                self._vision_up()
+                                self.vision.encode(src)
                     except (ValueError, OSError, RuntimeError) as e:    # RuntimeError: the encoder did not start
                         why = str(e)
                 if why is not None:
@@ -4875,16 +4993,19 @@ class Service:
                     raise ClientGone()
                 return fetched[src] if src in fetched else Vision.download(src) \
                     if src.startswith(("http://", "https://")) else src
+            v0 = time.monotonic()
             images = [fetch(src) for src in images]
+            v1 = time.monotonic()
             # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
             # run on the GPU at the same time - an encode during a running request left that request stuck at
             # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
             # same FIFO as the requests.
             with self._turn(cancel):
-                self._vision_up()
+                v2 = time.monotonic()
+                if os.getenv("STRATA_VISION_TRACE")=="1":
+                    print(f"[V1] fetch={v1-v0:.3f}s queue={v2-v1:.3f}s",flush=True)
                 try:
-                    encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
-                               else [self.vision.encode(src) for src in images])
+                    encoded = self._vb_encode(images,cancel,max_new)
                 finally:
                     self.last_image_at = time.time()
             # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
@@ -4946,7 +5067,24 @@ class Service:
             # conversation cache matches a picture by what it is, not by its embedding floats: a picture encoded again
             # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
             self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
-            write_temporary(combined, [p for p, _ in encoded])
+            if getattr(self.vision,'vb',None) and len(encoded)==1:
+                # Hard link inside the private request directory, not the public shm root.
+                combined = self.vision.dir / (uuid.uuid4().hex+'.sve')
+                self.embeddings.path = combined
+                try:
+                    os.link(encoded[0][0],combined)
+                except OSError:
+                    write_temporary(combined,[encoded[0][0]])
+            else:
+                write_temporary(combined, [p for p, _ in encoded])
+        if (os.environ.get("STRATA_PIN8")=="1" and req is not None and not images
+                and req.get("strata_prefix") is None and self.family!="deepseek41" and messages):
+            # Explicit delimiter: never guess an arbitrary checkpoint inside a user document.
+            text=messages[0].get("content") if isinstance(messages[0],dict) else None
+            if isinstance(text,str) and text.find("\n---QUESTION---\n")>=512:
+                req["strata_prefix"]={"message":0,"chars":text.index("\n---QUESTION---\n")}
+            elif len(messages)>1 and isinstance(text,str) and len(text)>=1024 and messages[0].get("role")=="system":
+                req["strata_prefix"]={"messages":1}
         if self.family == "deepseek41" and req is not None and req.get("strata_prefix") is None and not images:
             lead = self.deepseek_shared_start(messages)
             if lead:
@@ -5263,6 +5401,9 @@ class Service:
                     # loaded engine has nothing to start, so it does not wait for the fifo at all
                     if not par:
                         self.ensure_loaded()
+                        if (getattr(self.vision,'vb',None)=='adaptive' and self.vision_held
+                                and (not emb or max_new>256)):
+                            self._vb_restore()
                     elif not (self.loaded() and not self._vision_down()):
                         with self._inference_fifo(deadline, cancel):
                             self.ensure_loaded()
@@ -5295,6 +5436,8 @@ class Service:
                         gen = self.engine.generate(prompt, max_new - n, sampling, cancel, **extra_args)
                         q4_start = time.monotonic()
                         q4_first = None
+                        if emb and os.getenv("STRATA_VISION_TRACE")=="1":
+                            print(f"[V1] GENI prompt={len(prompt)}",flush=True)
                         recover_prompt = None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
@@ -5314,6 +5457,8 @@ class Service:
                                 n += 1
                                 if q4_first is None:
                                     q4_first = time.monotonic()
+                                    if emb and os.getenv("STRATA_VISION_TRACE")=="1":
+                                        print(f"[V1] GENI first={q4_first-q4_start:.3f}s",flush=True)
                                 if first_engine_token_s is None:
                                     first_engine_token_s = round(time.perf_counter() - waiting, 3)
                                     with self.status_lock:
@@ -8404,6 +8549,25 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         if not cfg:
             ap.error("--engine strata needs --config")
         cfg = with_component_engine(cfg)
+        vb = os.getenv('STRATA_VB','off')
+        if vb not in ('off','offload','adaptive','resident'):
+            ap.error('STRATA_VB: off, offload, adaptive or resident')
+        if vb != 'off':
+            if not cfg.get('vision'):
+                ap.error('VisionBoost needs a configured vision model and mmproj')
+            vv = dict(cfg['vision'])
+            exe = Path(__file__).resolve().parents[1]/'build-vision-v100/bin/strata-vision'
+            if not os.access(exe,os.X_OK):
+                ap.error(f'VisionBoost: missing {exe}')
+            mib = int(os.getenv('STRATA_VB_MIB','3072'))
+            if not 512<=mib<=8192: ap.error('STRATA_VB_MIB must be 512..8192')
+            vv['max_tokens']=Vision.token_limit(vv)
+            vv.update(exe=str(exe),gpu=True,elastic=True,elastic_mib=mib,snb_mode=vb,
+                      elastic_idle_s=86400 if vb=='resident' else 30)
+            vv.pop('cpu_exe',None)
+            vv.pop('cuda_device',None)
+            cfg=dict(cfg,vision=vv,vram_elastic=True,vram_segment_mib=256)
+            print(f"[VB] mode={vb} target={mib} MiB max_tokens={vv['max_tokens']}",flush=True)
         vision = None
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
         # missing shard or a plugin would break the promise the flag makes.

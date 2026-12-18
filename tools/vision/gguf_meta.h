@@ -86,6 +86,11 @@ inline bool copy_meta(const std::string& src, const std::string& dst, std::strin
         if (type == GGUF_TYPE_STRING) {
             std::string v;
             if (!r.str(v)) { err = r.err; return false; }
+            // Only the disposable header for MTMD; user text is tokenized by Strata.
+            if (key == "tokenizer.ggml.pre" && v == "qwen4" && std::getenv("STRATA_VB_READER")) {
+                v = "qwen35";
+                std::fprintf(stderr, "[VB] qwen4 -> qwen35 (MTMD temporary vocab only)\n");
+            }
             if (keep) gguf_set_val_str(out, key.c_str(), v.c_str());
         } else if (type == GGUF_TYPE_ARRAY) {
             uint32_t et = 0;

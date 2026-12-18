@@ -1,3 +1,4 @@
+#include "strata/kernels/hc8.hpp"
 #include "strata/core/q4trace.hpp"
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/core/mtp.hpp"
@@ -1039,11 +1040,15 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
         native_mmvq(wt_o_proj, wp_o_proj, xq_, bo_, (int) (NH * HD), (int) N, T, cs);
         g_mp.stamp(7, cs);
+        if(hc8::enabled){
+            gr_write(R_,bo_,inj_,gs,R_,cs);
+            hc8::project(R_,80,T,cs);
+        }
         // ---- the MLP hyper-connection (the attention write folded in)
         {
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
-                fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;
+                fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = !hc8::enabled;
                 fa[t].bo_prev = bo_ + t * N; fa[t].inj_prev = inj_ + t * HC;
                 fa[t].w_norm = f32("mlp_hyper_connection.hc_norm.weight");
                 fa[t].w_down = bf16("mlp_hyper_connection.input_mix_weight_down.weight");
@@ -1064,7 +1069,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         nsw.q8_1 = xq_;   // the routed experts read hit_xq_
         const SForm none{};
         const bool need_bf16_x = !shared_expert_native_bf16_enabled();
-        static const bool fuse_head_gr = [] {
+        static const bool fuse_head_gr = !hc8::enabled && [] {
             const char* v = std::getenv("STRATA_FUSE_HEAD_GR");
             return v != nullptr && std::atoi(v) != 0;
         }();
@@ -1158,6 +1163,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         // its own, so doing them after the loop changes nothing)
         if (!fuse_head_gr && !no_multi_gr)
             gr_write_multi(R_, y_, inj2_, gs, R_, T, cs);
+        if(hc8::enabled)hc8::project(R_,81,T,cs);
         g_mp.stamp(12, cs);
         // ---- the final mixer and the main model's head
         if (fuse_head_gr) {
@@ -1661,16 +1667,19 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     } else if (max_steps > 0) {
         g_dt.init();
         const bool dt = g_dt.on;
+        // Optional low-host-overhead path. Keep completion polling, max_steps,
+        // probability decisions, mapped copies and the final synchronization.
+        static const bool lean=[](){const char* v=std::getenv("STRATA_DRAFT8");return v && v[0]=='1';}();
         if (dt) g_dt.pre_ms += hms(t0);
         if (dt) cudaEventRecord(g_dt.eb[0], cs_);
-        Clock::time_point tl = Clock::now();
+        Clock::time_point tl = (dt || !lean) ? Clock::now() : Clock::time_point{};
         if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
         if (dt) g_dt.launch_ms += hms(tl);
         if (dt) cudaEventRecord(g_dt.ea[0], cs_);
-        (void) cudaStreamQuery(cs_);
+        if(!lean)(void) cudaStreamQuery(cs_);
         prefetch_ple(tokens[a]);
         progress_at("mtp draft: waiting for the GPU");   // #2065: a stall here read as "decode", the verify window before it
         auto wait_step = [&](int j) {
@@ -1679,10 +1688,10 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
 #if defined(_WIN32) || defined(__x86_64__)
                 _mm_pause();
 #endif
-                if ((++spins & 1023u) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
+                if ((++spins & (lean?4095u:1023u)) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
             }
         };
-        tl = Clock::now();
+        tl = (dt || !lean) ? Clock::now() : Clock::time_point{};
         wait_step(0);
         if (dt) g_dt.wait0_ms += hms(tl);
         drafts[0] = ((volatile int32_t*) h_out_)[0];
@@ -1691,16 +1700,16 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         n = 1;
         for (int j = 1; j < max_steps && (chain_rule_ ? chain_rule_(j - 1, pj) : pj >= min_p); ++j) {
             if (dt) cudaEventRecord(g_dt.eb[j], cs_);
-            tl = Clock::now();
+            tl = (dt || !lean) ? Clock::now() : Clock::time_point{};
             if (cudaGraphLaunch(cp ? step_exec_c_[j] : step_exec_[j], cs_) != cudaSuccess) {
                 err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
             if (dt) g_dt.launch_ms += hms(tl);
             if (dt) cudaEventRecord(g_dt.ea[j], cs_);
-            (void) cudaStreamQuery(cs_);
+            if(!lean)(void) cudaStreamQuery(cs_);
             prefetch_ple(drafts[j - 1]);
-            tl = Clock::now();
+            tl = (dt || !lean) ? Clock::now() : Clock::time_point{};
             wait_step(j);
             if (dt) g_dt.waitj_ms += hms(tl);
             drafts[j] = ((volatile int32_t*) h_out_)[j];
@@ -1710,7 +1719,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         }
         if (chain_rule_ && n >= max_steps) (void) chain_rule_(n - 1, pj);   // the last step of a full chain
         prefetch_ple(drafts[n - 1]);
-        const Clock::time_point t_pre_sync = Clock::now();
+        const Clock::time_point t_pre_sync = (dt || !lean) ? Clock::now() : Clock::time_point{};
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
             return false;

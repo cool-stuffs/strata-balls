@@ -260,6 +260,8 @@ public:
     void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
     static constexpr int kMaxSplitMulti = 96;
     /// run_split_multi's phases, accumulated ms: gate/up rows, the intermediate quantization, down rows.
+    // Set during single-threaded startup, before the inference pools run.
+    inline static int snb_gu = 3, snb_down = 3, snb_flags = 0;
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;
 

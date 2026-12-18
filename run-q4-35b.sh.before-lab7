@@ -1,0 +1,29 @@
+#!/bin/sh
+# BEGIN SNB6 + VisionBoost
+# CPU: Xeon E5-2689
+export STRATA_SNB_K=auto
+export STRATA_SNB_V2=1
+export STRATA_SNB_KERNEL6=auto
+export STRATA_SNB_BALANCE=1
+export STRATA_SNB_TUNE=1
+export STRATA_SNB_PRESET=13
+export STRATA_SNB_DECODE=3:3
+export STRATA_SNB_FLAGS=0
+export STRATA_SNB_FENCE=1
+# Expert arena
+export STRATA_ARENA_MMAP=1
+export STRATA_ARENA_MLOCK=1
+export STRATA_ARENA_READERS=4
+export STRATA_SNB_MAP=1
+export STRATA_SNB_SPARSE=1
+# VisionBoost: V100 SM70
+export STRATA_VB=adaptive
+export STRATA_VB_MIB=3072
+export STRATA_VB_RAM=1
+export STRATA_VISION_TRACE=1
+unset STRATA_VB_WARMUP
+# Normal inference, not Q4Trace profiling
+unset STRATA_PROFILE STRATA_PROFILE_EVERY STRATA_PROFILE_DIR STRATA_VERIFY_PROFILE STRATA_DECODE_TIMING
+# END SNB6 + VisionBoost
+cd "/home/mandryk/LLM/strata"
+exec "/home/mandryk/LLM/strata/.venv/bin/python" "/home/mandryk/LLM/strata/serve/server.py" "--tui" "--engine" "strata" "--config" "/home/mandryk/LLM/strata/strata-q4_lite.json" "--port" "8080" "--open"

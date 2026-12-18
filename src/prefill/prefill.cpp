@@ -1,3 +1,5 @@
+#include "strata/kernels/hc8.hpp"
+#include "strata/core/snb7.hpp"
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
@@ -2932,6 +2934,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             bool expect = false;
             pool_hold.held = g_cpu_pool_busy.compare_exchange_strong(expect, true, std::memory_order_acq_rel);
         }
+        const int lab_pp=snb7::pp.load(std::memory_order_relaxed);
+        if(snb7::measure){ ++snb7::chunks;if(stream_all)++snb7::bulk; }
         const bool ps_on = stream_all && m.pp && m.pp->ps_frac > 0.0;
         if (m.pp && !ps_on) m.pp->ps_flag.clear();
         // multi-GPU: the peer's ring - issue its copies up to `limit` / give entries back (the peer device is current)
@@ -3053,16 +3057,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             std::thread* t;
             ~IssuerJoin() { if (t->joinable()) { stop->store(true); t->join(); } }
         } issuer_join{&a_stop, &issuer};
-        const bool threaded_issue = stream_all && issuer_on;
+        const bool threaded_issue = stream_all && issuer_on && lab_pp!=3;
+        const bool light_spin=lab_pp==1 || lab_pp==4;
         if (threaded_issue) {
             issuer = std::thread([&] {
                 strata::platform::name_this_thread("strata-issue");
                 strata::aux_cpus::pin_current_thread();
                 const core::OnDevice od(m.device);
                 for (size_t idx = 0; idx < seq.size(); ++idx) {
+                    unsigned spins=0;
                     while (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
                         if (a_stop.load(std::memory_order_acquire)) return;
-                        std::this_thread::yield();
+                        if(light_spin) snb7::pause(spins); else std::this_thread::yield();
                     }
                     const StreamEntry& en = seq[idx];
                     const int sl = (int) (idx % (size_t) m.ring);
@@ -3090,7 +3096,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // the consumer's side: entry k's copy is on the copy stream (the thread issued it), then k is given back
         auto wait_issued = [&](size_t k) {
             if (!threaded_issue) return;
-            while (a_issued.load(std::memory_order_acquire) <= k) std::this_thread::yield();
+            unsigned spins=0;
+            while (a_issued.load(std::memory_order_acquire) <= k) {
+                if(light_spin) snb7::pause(spins); else std::this_thread::yield();
+            }
         };
         auto give_back = [&](size_t upto) {
             if (threaded_issue) a_consumed.store(upto, std::memory_order_release);
@@ -3681,7 +3690,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // launches over the experts in id order, each at most kMaxBatch experts of which at most a
                         // third of the ring streamed: the next batch's blobs arrive while one computes.  An expert
                         // the routing did not pick has no tiles; its ring slot is given back with its batch.
-                        const size_t per = (size_t) std::max(1, m.ring / 3);
+                        // Narrower waves start work earlier on a slow PCIe link. Never exceed the original bound.
+                        const size_t per = (size_t) std::max(1, m.ring / (lab_pp==2?6:lab_pp==4?9:3));
                         size_t k = seq_start[(size_t) l];
                         const size_t kend = seq_start[(size_t) l + 1];
                         for (int32_t e = 0; e < m.g->n_expert;) {
@@ -3716,9 +3726,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             } else {
                                 fused::experts(b, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                             }
-                            for (size_t kk = k0; kk < k; ++kk) {
-                                cudaEventRecord(m.used[kk % (size_t) m.ring], m.cs);
-                                m.used_of[kk % (size_t) m.ring] = (int) (kk % (size_t) m.ring);
+                            // One compute-stream fence protects all slots of the same fused launch.
+                            // Publish only after the event and slot aliases have been installed.
+                            if (k>k0 && lab_pp && lab_pp!=3) {
+                                const int last=(int)((k-1)%(size_t)m.ring);
+                                cudaEventRecord(m.used[last],m.cs);
+                                for(size_t kk=k0;kk<k;++kk)m.used_of[kk%(size_t)m.ring]=last;
+                                snb7::saved.fetch_add((long long)(k-k0-1),std::memory_order_relaxed);
+                            } else {
+                                for(size_t kk=k0;kk<k;++kk){
+                                    const int slot=(int)(kk%(size_t)m.ring);
+                                    cudaEventRecord(m.used[slot],m.cs);
+                                    m.used_of[slot]=slot;
+                                }
                             }
                             if (k > k0) {
                                 consumed = k;
@@ -3872,9 +3892,34 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (c <= strata::kernels::cpu::MAXT && (m.src->pinned(l, e) || !m.src->transient(l, e)))
                                     cand.emplace_back(c, e);
                             }
-                            std::sort(cand.begin(), cand.end());
-                            const double share = cpu_share_env() >= 0.0 ? cpu_share_env() : cpu_arm ? m.cpu_share_now : 0.0;
-                            const size_t take = std::min(cand.size(), (size_t) std::llround(share * (double) nstream));
+                            // Stable counting sort: candidate IDs were scanned in ascending order.
+                            if(lab_pp && cand.size()<=256){
+                                size_t offsets[strata::kernels::cpu::MAXT+1]{};
+                                std::pair<int32_t,int32_t> sorted[256];
+                                for(const auto& x:cand)++offsets[x.first];
+                                size_t next=0;
+                                for(auto& k:offsets){auto count=k;k=next;next+=count;}
+                                for(const auto& x:cand)sorted[offsets[x.first]++]=x;
+                                std::copy_n(sorted,cand.size(),cand.begin());
+                            } else std::sort(cand.begin(), cand.end());
+                            double share = cpu_share_env() >= 0.0 ? cpu_share_env() : cpu_arm ? m.cpu_share_now : 0.0;
+                            if(lab_pp && cpu_arm && cpu_share_env()<0.0){
+                                if(lab_pp==1) share=std::min(0.90,share*1.22);
+                                if(lab_pp==2) share*=0.72;
+                                if(lab_pp==3) share=0.0;
+                            }
+                            size_t take = std::min(cand.size(), (size_t) std::llround(share * (double) nstream));
+                            if(lab_pp==4 && cpu_arm && cpu_share_env()<0.0 && take){
+                                // Keep cheap rows on CPU; one PCIe blob is saved regardless of row count.
+                                double cost=0, budget=share*nstream*1.38;
+                                take=0;
+                                for(const auto& x:cand){
+                                    double next=cost+1.+0.68*(x.first-1);
+                                    if(next>budget || take+1>=(size_t)nstream) break;
+                                    ++take;cost=next;
+                                }
+                            }
+                            if(snb7::measure){++snb7::layers;snb7::stream+=nstream;}
                             n_stream = nstream;
                             // The CPU thread touches no ExpertSource (its blob() counts reads without a lock, and its
                             // calls race with this thread's own blob_stable()/pinned() ones): the pointers are taken
@@ -4773,6 +4818,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (use_mmq && !fused_l && lay.native && lay.fmt[(size_t) l].tail_off)
                             cudaMemcpyAsync(m.row_sd + r0c, m.cpu_ones, (size_t) rows_cpu * sizeof(float),
                                             cudaMemcpyHostToDevice, m.cs);
+                        if(snb7::measure)snb7::cpu+=n_cpu;
                         stats_.experts_cpu += n_cpu;
                     }
                     // no reading from a layer the share could not change (nothing taken) or with one-time costs
@@ -4832,7 +4878,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const bool cv_fused = steered && cvec_fuse() && !gr_unfused() && nl < LE && !(nl == 1 && ple_on) &&
                                       strata::kernels::cvec().n_embd == N && strata::kernels::cvec().hc == HC &&
                                       strata::kernels::cvec_tables(&cv_dir, &cv_s, &cv_on);
-                const bool fuse = !gr_unfused() && nl < LE && !(half == 1 && nl == 1 && ple_on) && (!steered || cv_fused);
+                const bool fuse = !hc8::enabled && !gr_unfused() && nl < LE && !(half == 1 && nl == 1 && ple_on) && (!steered || cv_fused);
                 const core::WeightRef* wnn = nullptr;
                 if (fuse) {
                     const core::LayerView vn(*m.wt, nl);
@@ -4883,6 +4929,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 } else {
                     gr_write(m.R, m.bo, m.inj, HC, T, m.cs);
                 }
+                if(hc8::enabled)hc8::project(m.R,2*l+half,T,m.cs);
                 if (steered && !cv_fused)   // --control-vector-scaled
                     strata::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
 #if defined(STRATA_HAVE_DFLASH2)
